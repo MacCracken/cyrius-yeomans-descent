@@ -39,9 +39,13 @@ cyrius build --agnos src/main.cyr build/descent-agnos     # static agnos ELF64
 [ASSIST] > run /bin/descent serve 4000
 ```
 
-AGNOS `epoll` watches only signalfd/timerfd (never sockets) and is 3-arg, so the
-Linux epoll multiplexer
-([ADR 0003](../adr/0003-single-thread-event-loop-concurrency.md)) becomes a
+**Use AGNOS 1.57.17 or later.** Before it the kernel's `rename` could not replace an
+existing file, so no save after character creation ever reached the disk and players
+lost all progress. Before 1.57.13 one client that stopped reading froze the server for
+everyone, because the kernel had no send with a time limit.
+
+Where Linux uses the epoll multiplexer
+([ADR 0003](../adr/0003-single-thread-event-loop-concurrency.md)), this build runs a
 `sleep_ms`-paced poll loop: drain non-blocking `sock_accept`, sweep the session
 list with non-blocking `sock_recv` — same single-threaded single-owner model, same
 2.5 s combat tick. The env knobs below are unchanged.
@@ -56,22 +60,17 @@ list with non-blocking `sock_recv` — same single-threaded single-owner model, 
 >   on a blank screen — no banner, no error, no close. `MAX_SESSIONS` is now
 >   target-aware, so an over-capacity client gets the same polite refusal it gets
 >   on Linux. The ceiling itself is a kernel-side limit, not ours.
-> - **Clean shutdown needs `@shutdown`.** There is no signalfd on this target, so
->   `SIGINT`/`SIGTERM` do not reach the loop. Before 1.7.21 there was **no
+> - **Clean shutdown needs `@shutdown`.** The poll loop installs no signalfd, so
+>   `SIGINT`/`SIGTERM` do not reach it. Before 1.7.21 there was **no
 >   in-band path either** — this guide claimed one and it did not exist — so the
 >   only way to stop the server was to kill it, and every connected player lost
 >   everything since their last autosave. Enable `YD_ADMIN=1` and use `@shutdown`.
 >
-> **Also unresolved on this target**, and stated rather than implied away: the
-> monotonic clock. Descent schedules everything — the combat tick, the save
-> sweep, the idle reaper, the zone-reset timer — off `mud_now_ms()`. Since 1.7.21
-> that reads `uptime_us` (#95, rdtsc-based) on AGNOS rather than `uptime_ms`
-> (#40), because the agnos syscall layer documents #40 as **frozen for a
-> foreground `run` program** — interrupts are disabled, so the 100 Hz timer that
-> drives it never fires. If that is accurate, a pre-1.7.21 server launched the
-> documented way never ticked at all: no combat, no autosave, no reset, while it
-> kept accepting logins. **Nobody has confirmed it on real hardware** — see the
-> harness note below.
+> **The clock.** Through 1.7.20 the server read a clock that AGNOS documents as
+> standing still for a foreground `run` program, which is how it is launched above. By
+> that account it never ticked — no combat, no autosave, no reset — while it kept
+> accepting logins; nobody measured it. The clock it reads now does run: the tick is
+> checked on a real kernel under QEMU, though not on hardware.
 
 **Persistence (`data/players/`, `data/audit.libro`) — read this if you ran an
 AGNOS build before 1.7.8.** This guide claimed persistence "works identically"
@@ -87,11 +86,11 @@ wrappers (`file_rename`, `xunlink`) or an explicit `#ifdef CYRIUS_TARGET_AGNOS`
 branch, a test asserts `src/persist.cyr` contains no raw numeric syscall, and CI
 builds both targets.
 
-**Scope of that claim, stated plainly:** CI *compiles* the AGNOS target; nothing
-here *executes* it. The syscall numbers and argument orders are now correct by
-construction against `lib/syscalls_x86_64_agnos.cyr`, but end-to-end persistence
-on a booted AGNOS kernel has not been re-verified since the fix. If you run one,
-that is the check worth reporting.
+**What has been checked since:** on AGNOS 1.58.2 under QEMU, with descent 1.8.2, a
+character's inventory survives `quit` and a reconnect, the record on the guest's disk
+is the rewritten one, and no `.tmp` file is left beside it. CI only *compiles* the
+AGNOS target; that check is the harness below, run by hand. Nobody has run it on real
+hardware — if you do, that is the check worth reporting.
 
 ### Booting AGNOS and playing the MUD end-to-end
 
@@ -120,26 +119,16 @@ descent is launched by staging a file rather than by adding a hook of its own:
 BENCH_CONNECT_SELFTEST=1 sh scripts/build.sh
 ```
 
-> **What it found on its first run — read this before deploying on AGNOS.**
->
-> **A player cannot create a character or log in. The server dies the moment a
-> passphrase is entered**, with the kernel reporting `run: exit 142` (128+14, the
-> ring-3 page-fault kill code).
->
-> Everything up to that point works, and works well: the zone loads (21 rooms, 10
-> object templates, 4 mob templates, 4 classes), the persistence engine opens,
-> `sock_listen` binds, a client connects, the 213-byte MOTD and the Telnet
-> `IAC WILL ECHO` negotiation arrive intact, a name is accepted, and the server
-> replies `New operative — choose a passphrase`. Idling a connection for 20 s is
-> stable. **The fault is at `ident_derive`** — the Ed25519/SHA-256 key derivation
-> — and it lands in the crypto's per-thread scratch banking (`cbank()` →
-> `thread_local_get`, `lib/sigil-mldsa.cyr`), which self-installs a TLS block on
-> first use. That is vendored `lib/` plus the kernel's TLS support, not descent's
-> code, so it is **not fixable from this repo**.
->
-> This is why the earlier claim that "AGNOS persistence works end to end" was
-> misleading: it was measured under an agnos→Linux syscall translator, which
-> emulates userland and does not reproduce this.
+It checks the banner, a login, that the tick runs, that a client which stops reading
+does not hold up the others and is not cut off, that long replies and a farewell
+arrive whole, and that an inventory survives a reconnect. `SCENARIO=stall` (or `tick`,
+`burst`, `persist`) runs one of them, and `KEEP=1` leaves the disk image to look at.
+`LINK_DELAY_US=40000` makes every command take about 70 ms, like a player far away.
+
+> **On its first run, at 1.7.21, nobody could log in on AGNOS**: the server died with
+> `run: exit 142`, a page fault in ring 3, the moment a passphrase was entered. That
+> has not happened since AGNOS 1.57.14. It lay somewhere between that summer's kernel
+> and libraries and November's, and which change fixed it was never established.
 
 ## Configuration (file)
 
@@ -188,12 +177,33 @@ with `YD_ADMIN=1` to enable them, then from any in-world session:
 - `@shutdown` — **since 1.7.21.** Stop the server cleanly from in-band: it saves
   every connected session, flushes the audit tally and closes the listener, the
   same exit path `SIGINT`/`SIGTERM` takes. On Linux prefer the signal; **on AGNOS
-  this is the only clean shutdown there is**, because that build has no signalfd
-  (see below).
+  this is the only clean shutdown there is**, because that build installs no
+  signalfd (see above).
+
+A shutdown, by verb or by signal, takes up to 5 s if a client's machine has not taken
+all its output yet; everything is saved before that wait begins (1.8.2).
 
 There is **no operator authentication yet** — `YD_ADMIN=1` enables the verbs for
 *every* connected player. Run with admin off on any shared/public deployment;
 real operator auth (the Joshua interface) is a post-1.0 milestone.
+
+## Slow clients
+
+A client that falls behind on reading does not hold up anyone else, and since 1.8.2 its
+next commands do not cost it the answers it is still owed, on either target:
+
+- Its next commands wait until it has taken the output it is owed.
+- When it leaves (`quit`, an idle timeout, a refused login) it has 5 s to take the rest,
+  and then the connection is closed. On Linux that is noticed at the next event or combat
+  tick. Until its output has left the server's queue the character counts as connected,
+  so logging in again right away can be refused.
+- On Linux the socket is then kept for up to 5 s more, or until the client hangs up, so
+  that what is still on its way arrives. What the client sends in that time is thrown
+  away. At most 64 sockets are kept like that. The operating system counts them as the
+  server's connections, `@stats` does not.
+- Everything a client is sent goes through one queue of 4,096 bytes, and what does not
+  fit is dropped: what other players and the combat tick send while it is behind, or
+  very long answers to commands that arrived together (up to eight run at a time).
 
 ## Persistence & data files
 
@@ -243,21 +253,21 @@ and wondered what it was, this is it.
   servers resume from the wrong segment and report the chain as *tampered with*
   when nothing had been. 1.7.21 makes that self-heal, but a hand-renumbered
   directory is still the one input the format cannot reason about.
-- **If the log stops, you will not be told.** A read-only `data/`, a full disk or
-  wrong ownership makes every audit write fail **silently**: the server carries on
-  authenticating players while writing nothing at all, with byte-identical
-  output. Measured with `chmod 0444` and with the log symlinked to `/dev/full` —
-  zero new entries, server alive, stdout+stderr identical at 305 bytes.
+- **If the log stops, the server says so once.** When an audit write fails — a
+  read-only `data/`, a full disk, wrong ownership — it prints
 
-  1.7.21 added the detector and a one-line operator warning, **and it cannot fire
-  yet.** It tests `filestore_append(...) < 0`, and libro's `filestore_append`
-  ([`lib/libro.cyr:3791`](../../lib/libro.cyr:3791)) discards its own callee's
-  return and ends `return 0;` unconditionally. The arm is in place for the day
-  that widens upstream; until then it is dead code.
+  ```
+  server: AUDIT LOG IS NOT BEING WRITTEN — check data/ permissions and free space.
+  ```
 
-  **So detection is out-of-band and manual.** Watch `data/audit.libro`'s size and
-  mtime, and check them after any change to disk, permissions or ownership under
-  `data/`. This is an open hole, tracked as item **BN**'s upstream half.
+  the first time, and carries on serving players. The store prints a line of its
+  own to stderr for every event it could not write. Each lost event is gone, but the
+  chain is kept whole: the events after the outage follow on from the last one that
+  reached the disk, so the log does not read as tampered with.
+
+  **Before 1.8.2 nothing was printed at all**: the warning was in the code from
+  1.7.21, and the store reported every write as a success. After a full disk on one
+  of those versions, check that the log's last entry is as recent as it should be.
 
 Records are crash-safe: a `kill -9` mid-write leaves the previous complete
 record intact. Each record is Ed25519-signed and version-stamped (`schema = 1`);

@@ -1,0 +1,48 @@
+# scratch.cyr — where the suite and the benches keep their files.
+#
+# Both save characters and write audit events. Those belong in files of their own:
+# data/players and data/audit.libro are the operator's. And nothing of them is left
+# behind when the run is over.
+#
+# Include it after src/server.cyr.
+
+# Send saves and audit events to our own files. Call it before any persist_init(),
+# which reads the paths. It also clears away what a run that was cut short left.
+fn scratch_begin(): i64 {
+    DP_PLAYERS   = "data/test-players";
+    DP_PLAYERS_S = "data/test-players/";
+    DP_AUDIT     = "data/test-audit.libro";
+    return scratch_end();
+}
+
+# Remove them again. The paths are spelled out here so that this can never be pointed
+# at anything else.
+fn scratch_end(): i64 {
+    xunlink("data/test-audit.libro");
+    _scratch_empty("data/test-players/", 1);
+    xrmdir("data/test-players");
+    return 0;
+}
+
+# Remove everything in the directory `dir` (which ends in a slash), and in the
+# directories in it down to `depth`.
+fn _scratch_empty(dir, depth): i64 {
+    var names = dir_list(str_from(dir));
+    var path = alloc(PATH_CAP);
+    var i = 0;
+    while (i < vec_len(names)) {
+        var nm = vec_get(names, i);
+        if (_join2(path, dir, str_data(nm), str_len(nm)) == 1) {
+            if (xunlink(path) != 0 && depth > 0) {
+                var n = strlen(path);
+                store8(path + n, 47);                # '/'
+                store8(path + n + 1, 0);
+                _scratch_empty(path, depth - 1);
+                store8(path + n, 0);
+                xrmdir(path);
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}

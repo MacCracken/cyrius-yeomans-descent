@@ -220,6 +220,12 @@ fn persist_init(): i64 {
 # Best-effort by design: a missing, empty or unreadable store leaves the chain at
 # genesis, which is correct for a first run and no worse than the old behaviour
 # for anything else.
+#
+# 1.8.2 — a tail that is not a hash counts as unreadable. libro (2.15.0) stores no
+# entry whose prev_hash is neither empty nor a hash, and a refused entry is taken
+# back off the chain, so a chain resumed from such a tail would refuse every event
+# for the life of the process. A damaged last record costs one broken link, which
+# is what is true of that file; it must not cost the log.
 fn _audit_resume_head(): i64 {
     if (g_audit_chain == 0) { return 0; }
     # 1.7.4 / ADR 0009 — THE CRASH WINDOW, and this is where it closes.
@@ -240,21 +246,44 @@ fn _audit_resume_head(): i64 {
             }
         }
     }
-    if (hn == 0) { return 0; }
+    if (_audit_is_hash(g_audit_head, hn) == 0) { return 0; }
     chain_set_prev_hash(g_audit_chain, str_new(g_audit_head, hn));
     return 0;
 }
 
+# Is p[0,n) a hash as libro writes one: 64 lower-case hex digits?
+fn _audit_is_hash(p, n): i64 {
+    if (n != 64) { return 0; }
+    var i = 0;
+    while (i < n) {
+        var c = load8(p + i) & 0xFF;
+        var ok = 0;
+        if (c >= 48 && c <= 57)  { ok = 1; }   # 0-9
+        if (c >= 97 && c <= 102) { ok = 1; }   # a-f
+        if (ok == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
 # Extract the `"hash":"<hex>"` of the LAST complete JSONL record in buf[0,n).
-# Returns a str, or 0 if no complete record is present. Scans backwards for the
-# final occurrence so a partial leading line (the window may start mid-record)
-# is ignored, and requires a trailing newline so a torn final write is skipped.
+# Returns a str, or 0 if no complete record is present. Scans for the final
+# occurrence so a partial leading line (the window may start mid-record) is
+# ignored, and skips a torn final write.
+#
+# 1.8.2 — a last line with no newline is not torn if the newline is all it lost.
+# libro's next append supplies one, and the record counts again; resuming from the
+# record before it would leave two that name the same predecessor, which reads as
+# tampering for good. The `}` that ends a record comes after its hash, so a line
+# ending in one is taken in. If that was only a `}` inside its `details`, the line has
+# no hash yet, and the record before it is found all the same.
 fn _audit_last_hash(buf, n): i64 {
     var end = n;
     while (end > 0) {
         if ((load8(buf + end - 1) & 0xFF) == 10) { break; }
         end = end - 1;
     }
+    if (n > 0 && (load8(buf + n - 1) & 0xFF) == 125) { end = n; }
     if (end == 0) { return 0; }
     var key = "\"hash\":\"";
     var klen = strlen(key);
@@ -289,9 +318,11 @@ fn _audit_last_hash(buf, n): i64 {
 # without a test that could see it. A counter at the call site cannot be wrong
 # about how many entries were written.
 var g_audit_emitted = 0;
-# 1.7.21 (BN) — latched once the audit store refuses a write, so a broken disk
-# produces one operator-visible line rather than one per event. Never cleared:
-# an audit chain with a hole in it stays suspect for the life of the process.
+# 1.7.21 (BN) — latched once the audit store refuses a write, so that the operator is
+# told what is wrong once, and not once per event. libro adds a line of its own to
+# stderr for every event it could not store (since 2.15.0). Never cleared: the log
+# that comes back still links (1.8.2), but it is missing events, and it stays suspect
+# for the life of the process.
 var g_audit_store_failed = 0;
 
 # Owned storage for the chain's resumed prev-link (1.7.3). A SHA-256 hex digest
@@ -318,10 +349,10 @@ enum AuditRotate {
     # fallback and the boundary walk assume.
     AUDIT_SEG_MAX = 4096;
     # Ticks between size probes. A TICK COUNT, not a clock: a `now - last` rule
-    # never fires on AGNOS's frozen sys_uptime_ms, which would silently disable
-    # rotation on one of the two supported targets. 24 ticks = 60 s at the
-    # authored 2.5 s cadence; the probe is 2.6 us and zero arena, so it costs
-    # nothing on the other 23.
+    # never fires on a clock that stands still, as AGNOS's did until cyrius 6.6.1,
+    # and that would silently disable rotation on one of the two supported
+    # targets. 24 ticks = 60 s at the authored 2.5 s cadence; the probe is 2.6 us
+    # and zero arena, so it costs nothing on the other 23.
     AUDIT_ROTATE_TICKS = 24;
     # "<segno> <hash>": 19 digits + a space + a 64-byte hash = 84, rounded up.
     # Well under the 153-byte str_builder doubling cliff _audit_rollup documents.
@@ -343,25 +374,24 @@ var g_audit_head = 0;
 fn audit_event(sev, action, who, wholen): i64 {
     if (g_audit_chain == 0) { return 0; }
     # 1.7.1 — NEVER write an entry whose `details` is empty, because such an
-    # entry reports ITSELF as tampered with.
+    # entry used to report ITSELF as tampered with.
     #
-    # libro's read path (lib/libro.cyr:4155) substitutes `str_from("{}")` when a
-    # loaded record's details is absent or zero-length. The hash is computed over
-    # the details, so an entry WRITTEN with "" is READ BACK as "{}", recomputes to
-    # a different hash, and fails entry_verify — and because each entry links to
-    # its predecessor, it breaks chain verification from that point on. A
-    # tamper-evident log that manufactures its own tamper reports is worse than no
-    # log, because it trains an operator to ignore the alarm.
+    # libro's read path substituted "{}" when a loaded record's details was absent
+    # or zero-length. The hash is computed over the details, so an entry WRITTEN
+    # with "" was READ BACK as "{}", recomputed to a different hash, and failed
+    # entry_verify — and because each entry links to its predecessor, it broke
+    # chain verification from that point on. A tamper-evident log that manufactures
+    # its own tamper reports is worse than no log, because it trains an operator to
+    # ignore the alarm.
     #
     # Every call site passes SS_NAME_LEN, which is 0 until a name is accepted, so
     # any audit on a session that has not named itself yet writes one of these.
     # Measured in the live data/audit.libro at the time of the fix: 436 of 37902
     # records, all create.fail / create.dup / save / char.create.
     #
-    # Writing exactly what the reader will reconstruct — "{}" — is what makes the
-    # round trip hash-stable. The upstream substitution is arguably the real bug
-    # (an entry should read back as it was written) and is filed against libro,
-    # but this side of it is ours: we chose to pass an empty details.
+    # libro 2.15.0 (vendored at 1.8.2) no longer substitutes: an empty details
+    # reads back empty and verifies. "{}" stays, because it is what the log already
+    # holds for a nameless event and because an older libro reads this file too.
     #
     # The existing records are deliberately NOT repaired. Rewriting a
     # hash-chained log is the one thing it exists to prevent.
@@ -390,21 +420,25 @@ fn audit_event(sev, action, who, wholen): i64 {
     # **byte-identical at 305 bytes** across baseline, both outages and recovery.
     # The operator has no way to learn that the security log stopped.
     #
-    # UPSTREAM HALF, stated not hidden: `filestore_append` (lib/libro.cyr) discards
-    # `file_append_locked`'s return and hands back a hard 0, so there is nothing
-    # here to test yet — this arm is armed for the day it widens, and until then
-    # only the counter ordering and the latch below are real. Both are still worth
-    # having: the counter stops lying immediately, and one stderr line beats none.
+    # 1.8.2 — and the store can now say so. Through libro 2.14.0
+    # `filestore_append` answered 0 whatever happened, so everything below was
+    # armed and could not fire. From 2.15.0 it answers -1 when the record is not in
+    # the file.
     var wrote = 1;
     if (g_audit_store != 0) {
         if (filestore_append(g_audit_store, e) < 0) { wrote = 0; }
     }
     if (wrote == 1) { g_audit_emitted = g_audit_emitted + 1; }
     else {
-        # LATCHED. A full disk would otherwise emit one line per audit event,
-        # which is the same unbounded-output shape 1.7.1 removed from the audit
-        # rollup — and an `audit_event` to report it is useless, because the store
-        # is the thing that is broken.
+        # 1.8.2 — TAKE THE ENTRY BACK OFF THE CHAIN. The head moved to it when it
+        # was appended, so the next entry that does reach the disk would name a
+        # predecessor nobody has, and once the disk was healthy again the log would
+        # read as tampered with at exactly the place it had merely been full.
+        chain_rewind(g_audit_chain, e);
+        # LATCHED. A full disk would otherwise repeat this line for every audit
+        # event; the one libro prints for each of them is not ours to latch. An
+        # `audit_event` to report it is useless, because the store is the thing that
+        # is broken.
         if (g_audit_store_failed == 0) {
             g_audit_store_failed = 1;
             println("server: AUDIT LOG IS NOT BEING WRITTEN — check data/ permissions and free space.");
@@ -422,17 +456,22 @@ fn audit_event(sev, action, who, wholen): i64 {
 
 # === The audit rollup window (1.7.1). ===
 #
-# THE BUG. Every audit_event costs 1944 bytes that this process can never reuse —
+# 1.8.2 — the per-event figures below are 1.7.1's. With libro 2.15.0 one event
+# costs 240 bytes of bump arena and nothing on the freelist (measured over 100
+# events). The reasoning stands: 240 is not zero, and at 100 reconnects/s it is
+# still 82 MiB/hour with no ceiling, so the rollup stays.
+#
+# THE BUG. Every audit_event cost 1944 bytes that this process can never reuse —
 # 1640 of BUMP arena (alloc() has no free at all) plus 304 of freelist blocks that
 # nothing ever releases (libro's hasher_new and the SHA-256 context; there is no
 # hasher_free, and the freelist never munmaps, so an un-freed block is as
-# permanent as a bump byte). At 100 reconnects/s that is 667 MiB/hour with no
+# permanent as a bump byte). At 100 reconnects/s that was 667 MiB/hour with no
 # ceiling: lib/alloc.cyr mmaps a fresh 256 MB chunk on overflow, so it grows until
 # the kernel refuses and alloc() starts returning 0. Reachable unauthenticated —
 # connect, give a name, fail the confirm five times, disconnect, repeat.
 #
-# Only 48 of those 1944 bytes are ours (three str_from/str_new headers; str_new
-# BORROWS its payload rather than copying). 97% is inside lib/ and needs an
+# Only 48 of those 1944 bytes were ours (three str_from/str_new headers; str_new
+# BORROWS its payload rather than copying). 97% was inside lib/ and needed an
 # upstream release. WHAT IS ENTIRELY OURS IS THE EVENT COUNT, and it is the only
 # lever that exists.
 #
@@ -541,9 +580,9 @@ enum AuditRollup {
     # 8192/100 = 82 s against 60 s is 1.4x, not an order of magnitude.
     #
     # A frozen clock is therefore CHEAPER than a working one, not silent. That
-    # matters because on AGNOS clock_now_ms is sys_uptime_ms, which
-    # lib/syscalls_x86_64_agnos.cyr documents as FROZEN for a foreground `run`
-    # program executing with interrupts cleared.
+    # mattered because on AGNOS clock_now_ms was FROZEN for a foreground `run`
+    # program executing with interrupts cleared (until cyrius 6.6.1; see
+    # mud_now_ms in session.cyr).
     AUDIT_SUPPRESS_MAX = 8192;
     AUDIT_NAMES_MAX = 6;
     # Scratch for the rollup details string. 1 ('+') + 20 (an i64 is at most 19
@@ -705,10 +744,11 @@ fn audit_keyed(key, sev, action, who, wholen, now_ms): i64 {
     var sl = _audit_slot(key);
 
     # "A window is open" is AKE_EMITTED > 0, never a timestamp sentinel. This is
-    # load-bearing: clock_now_ms is CLOCK_MONOTONIC and on AGNOS can read 0 and
-    # stay there, so a `wopen == 0 means closed` test would re-open the window on
-    # every event and write verbatim every time — silently removing the bound
-    # entirely, on the one target where you cannot watch it happen. Same bug class
+    # load-bearing: the clock is monotonic from an arbitrary zero, and on AGNOS it
+    # used to be able to read 0 and stay there, so a `wopen == 0 means closed` test
+    # would have re-opened the window on every event and written verbatim every
+    # time — silently removing the bound entirely, on the one target where you
+    # cannot watch it happen. Same bug class
     # as save_sweep_due's `last == 0` (1.6.8) and chpass_rate_limited's.
     # AUDIT_VERBATIM_MAX is COMPARED here, not just documented. Until 1.7.2 this
     # read `== 0` and the constant appeared in exactly two places, both of them
@@ -1113,8 +1153,7 @@ fn _audit_mark(n, hash, hlen): i64 {
 
 # Is this the tick that probes the log's size? Pure and total, taking the counter
 # as a PARAMETER. A tick count rather than a clock because a `now - last` rule
-# never fires on AGNOS's frozen sys_uptime_ms — which would silently disable
-# rotation on exactly one of the two supported targets.
+# never fires on a clock that stands still — see AUDIT_ROTATE_TICKS.
 fn audit_rotate_check_due(ticks): i64 {
     if (ticks <= 0) { return 0; }
     if ((ticks % AUDIT_ROTATE_TICKS) == 0) { return 1; }
@@ -2222,8 +2261,8 @@ var g_obj_offline = 0;      # per-template offline holdings; index-parallel to g
 # `alloc`ed inside the walk's loops, which is an unbounded bump leak on a path
 # that runs on EVERY zone reset — `alloc` has no free, so it would have been
 # ~3 x PATH_CAP per record per reset, forever. That is the defect class of 1.7.1's
-# item C and of the still-open item AA, and it very nearly shipped inside the fix
-# for a different unbounded-growth bug.
+# item C, and it very nearly shipped inside the fix for a different
+# unbounded-growth bug.
 var g_census_sub  = 0;
 var g_census_pre  = 0;
 var g_census_path = 0;
@@ -3019,6 +3058,7 @@ fn _confirm_mismatch(s): i64 {
     store64(s + SS_FAILS, fails);
     # G3 (1.6.12) — one durable audit entry per session, not one per attempt.
     #
+    # (1.6.12's figures; libro 2.15.0 brought the 1640 below down to 240.)
     # Every audit_event costs 1640 bytes of BUMP arena that alloc() can never
     # reclaim (1416 B of it inside libro's filestore_append, which is upstream
     # and CLAUDE.md forbids touching) plus ~360 B appended to a never-rotated

@@ -38,10 +38,21 @@ There are also two transport realities that the model has to coexist with:
 > **Amended 1.7.21 — THERE ARE TWO DRIVERS, and this record did not admit it.**
 >
 > (E)+(β) above describes the **Linux/epoll** driver. A **second driver exists for
-> AGNOS**, because that target's `epoll` is 3-arg and watches only
-> signalfd/timerfd — it cannot watch a socket. That arm sweeps `g_session_head`
-> with non-blocking `sock_recv`, paced by `sys_sleep_ms(20)`, and has no signalfd,
-> so `@shutdown` is its only exit.
+> AGNOS**, because that target's `epoll` was 3-arg and watched only
+> signalfd/timerfd — it could not watch a socket. (It can since AGNOS 1.57.17, and
+> its wait takes a timeout; this driver has not been moved onto it.) That arm sweeps
+> `g_session_head` with non-blocking `sock_recv`, paced by `sys_sleep_ms(20)`, and
+> installs no signalfd, so `@shutdown` is its only exit. Its sends carry their own
+> ceiling (`session_send`, 1.8.2), because a plain AGNOS socket write waits for the
+> client.
+>
+> **Amended 1.8.2, for both drivers.** A session that still owes output after its drain
+> has its further commands held until it does not, and is closed only when its queue is
+> out or 5 s have passed. Without that, a drain that gives up early costs the client
+> the replies that no longer fit in its queue. What the kernel still holds after that is
+> `conn_close`'s business, and there the two differ. On Linux the server ends its own
+> direction and keeps the socket until the client hangs up or 5 s have passed. AGNOS
+> cannot end one direction, so there it throws away what it has not read, and closes.
 >
 > **The concurrency model is unchanged** — still one thread, still single-writer,
 > still the same tick. What changed is that **every rule now has two homes**, and

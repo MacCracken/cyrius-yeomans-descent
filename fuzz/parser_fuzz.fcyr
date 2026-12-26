@@ -87,7 +87,7 @@ while (li < 500) {
     li = li + 1;
 }
 parser_parse(pa, inbuf, 500);
-if (parser_count(pa) > PA_MAX_TOKENS) { syscall(60, 10); }
+if (parser_count(pa) > PA_MAX_TOKENS) { syscall(SYS_EXIT, 10); }
 
 # --- 100k random iterations ---
 # 1.7.17 (AQ) — COVERAGE IS ASSERTED, not assumed. The whole reason this gate was
@@ -140,13 +140,13 @@ while (iter < 100000) {
 
     # Invariant 1: token count bounded.
     var count = parser_count(pa);
-    if (count < 0)          { syscall(60, 20); }
-    if (count > PA_MAX_TOKENS) { syscall(60, 21); }
+    if (count < 0)          { syscall(SYS_EXIT, 20); }
+    if (count > PA_MAX_TOKENS) { syscall(SYS_EXIT, 21); }
 
     # Invariant 2: norm buffer bounded.
     var norm_len = load64(pa + PA_NORM_LEN);
-    if (norm_len < 0)        { syscall(60, 22); }
-    if (norm_len > NORM_CAP) { syscall(60, 23); }
+    if (norm_len < 0)        { syscall(SYS_EXIT, 22); }
+    if (norm_len > NORM_CAP) { syscall(SYS_EXIT, 23); }
     if (norm_len > max_norm)  { max_norm = norm_len; }
     if (norm_len == NORM_CAP) { hit_norm_cap = hit_norm_cap + 1; }
     if (count == PA_MAX_TOKENS) { hit_token_cap = hit_token_cap + 1; }
@@ -156,9 +156,9 @@ while (iter < 100000) {
     while (t < count) {
         var off = tok_off(pa, t);
         var tl  = tok_len(pa, t);
-        if (off < 0)            { syscall(60, 24); }
-        if (tl  < 1)            { syscall(60, 25); }
-        if (off + tl > norm_len) { syscall(60, 26); }
+        if (off < 0)            { syscall(SYS_EXIT, 24); }
+        if (tl  < 1)            { syscall(SYS_EXIT, 25); }
+        if (off + tl > norm_len) { syscall(SYS_EXIT, 26); }
         t = t + 1;
     }
 
@@ -166,12 +166,12 @@ while (iter < 100000) {
     var di = parsed_dobj(pa);
     var ii = parsed_iobj(pa);
     var pi = load64(pa + PA_PREP_IDX);
-    if (di < 0 - 1)      { syscall(60, 30); }
-    if (di >= count)     { syscall(60, 31); }
-    if (ii < 0 - 1)      { syscall(60, 32); }
-    if (ii >= count)     { syscall(60, 33); }
-    if (pi < 0 - 1)      { syscall(60, 34); }
-    if (pi >= count)     { syscall(60, 35); }
+    if (di < 0 - 1)      { syscall(SYS_EXIT, 30); }
+    if (di >= count)     { syscall(SYS_EXIT, 31); }
+    if (ii < 0 - 1)      { syscall(SYS_EXIT, 32); }
+    if (ii >= count)     { syscall(SYS_EXIT, 33); }
+    if (pi < 0 - 1)      { syscall(SYS_EXIT, 34); }
+    if (pi >= count)     { syscall(SYS_EXIT, 35); }
 
     # Drive the resolve paths on whichever object tokens the parse found.
     if (di >= 0) {
@@ -181,8 +181,8 @@ while (iter < 100000) {
         if (k == QUAL_ALL) {
             var w = resolve_all(load64(&bp), load64(&bl), &names, scope_n, out, PA_MAX_TOKENS);
             # Invariant 5: never write past the cap.
-            if (w > PA_MAX_TOKENS) { syscall(60, 40); }
-            if (w < 0)          { syscall(60, 41); }
+            if (w > PA_MAX_TOKENS) { syscall(SYS_EXIT, 40); }
+            if (w < 0)          { syscall(SYS_EXIT, 41); }
         }
         if (k == QUAL_NTH) {
             resolve_nth(load64(&bp), load64(&bl), &names, scope_n, load64(&num));
@@ -218,16 +218,16 @@ print("  hit NORM_CAP    : ", 20); print_num(hit_norm_cap); println("");
 print("  hit token cap   : ", 20); print_num(hit_token_cap); println("");
 if (max_len_fed <= 320) {
     println("parser_fuzz: FAIL — the generator never fed a line longer than the old ceiling.");
-    syscall(60, 30);
+    syscall(SYS_EXIT, 30);
 }
 if (hit_norm_cap == 0) {
     println("parser_fuzz: FAIL — NORM_CAP was never reached, so pa_emit_byte's cap");
     println("            branch was never executed. The gate is not testing its guard.");
-    syscall(60, 31);
+    syscall(SYS_EXIT, 31);
 }
 if (hit_token_cap == 0) {
     println("parser_fuzz: FAIL — PA_MAX_TOKENS was never reached.");
-    syscall(60, 32);
+    syscall(SYS_EXIT, 32);
 }
 syscall(1, 1, "parser_fuzz: ok\n", 16);
-syscall(60, 0);
+syscall(SYS_EXIT, 0);

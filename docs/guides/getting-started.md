@@ -17,7 +17,7 @@ cyrius test                                               # run [build].test + t
 
 - `src/main.cyr` — entry point. Top-level `var r = main(); syscall(SYS_EXIT, r);`.
 - **`tests/cyrius-yeomans-descent.tcyr` — the test suite. Put unit cases HERE.**
-  1502 assertions; `cyrius test` auto-discovers it.
+  1657 assertions; `cyrius test` auto-discovers it.
 - `benches/*.bcyr` — **the real benchmarks** (`cyrius bench`): `bench_loaders`,
   `bench_telnet`, `bench_persist`, `bench_tick_budget`, `bench_combat`. Several
   gate on both time *and* bytes of never-reclaimed arena.

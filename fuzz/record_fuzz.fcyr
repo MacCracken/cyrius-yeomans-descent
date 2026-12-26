@@ -109,11 +109,11 @@ while (iter < 100000) {
     if (got != 0) {
         hits = hits + 1;
         var vl = load64(&vlen);
-        if (vl < 0)            { syscall(60, 40); }
-        if (vl > len)          { syscall(60, 41); }
-        if (got < buf)         { syscall(60, 42); }
-        if (got > buf + len)   { syscall(60, 43); }
-        if (got + vl > buf + len) { syscall(60, 44); }
+        if (vl < 0)            { syscall(SYS_EXIT, 40); }
+        if (vl > len)          { syscall(SYS_EXIT, 41); }
+        if (got < buf)         { syscall(SYS_EXIT, 42); }
+        if (got > buf + len)   { syscall(SYS_EXIT, 43); }
+        if (got + vl > buf + len) { syscall(SYS_EXIT, 44); }
         if (vl > max_hit_len) { max_hit_len = vl; }
     } else {
         misses = misses + 1;
@@ -123,8 +123,8 @@ while (iter < 100000) {
     var got2 = _scan_kv(buf, len, "pubkey", &vlen);
     if (got2 != 0) {
         var vl2 = load64(&vlen);
-        if (vl2 < 0)               { syscall(60, 45); }
-        if (got2 + vl2 > buf + len) { syscall(60, 46); }
+        if (vl2 < 0)               { syscall(SYS_EXIT, 45); }
+        if (got2 + vl2 > buf + len) { syscall(SYS_EXIT, 46); }
     }
 
     iter = iter + 1;
@@ -136,11 +136,11 @@ print("  longest value found: ", 23); print_num(max_hit_len); println("");
 # Coverage, asserted rather than assumed — see the AQ note in parser_fuzz.
 if (hits == 0) {
     println("record_fuzz: FAIL — the scanner never matched, so only its reject path ran.");
-    syscall(60, 47);
+    syscall(SYS_EXIT, 47);
 }
 if (misses == 0) {
     println("record_fuzz: FAIL — the scanner always matched; the reject path never ran.");
-    syscall(60, 48);
+    syscall(SYS_EXIT, 48);
 }
 syscall(1, 1, "record_fuzz: ok\n", 16);
-syscall(60, 0);
+syscall(SYS_EXIT, 0);

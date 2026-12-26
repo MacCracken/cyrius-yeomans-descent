@@ -33,12 +33,20 @@ jobs:
           # deps` couldn't find it — "dep X requires 'Y' … not in the cyrius stdlib".)
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Download, then run: in `curl … | sh` a failed or cut-off download still
+          # runs whatever arrived, and the step reports the shell's status, not
+          # curl's.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve dependencies
-        run: cyrius deps
+        # `--locked` resolves the tags, writes nothing, and fails naming each file
+        # of lib/ or cyrius.lock that differs from them. A plain `cyrius deps`
+        # repairs the checkout instead, so a commit whose lib/ did not match its own
+        # manifest built green here; 1.7.22 and 1.7.24 each found one by hand.
+        run: cyrius deps --locked
 
       - name: Build
         run: |
@@ -73,8 +81,8 @@ jobs:
         # The workaround it came from was real but is long stale: at cyrius 6.0.1
         # the released-tarball toolchain couldn't find tests/*.tcyr ("No .tcyr files
         # found in tests/tcyr/ or tests/"). 6.4.72's corpus walker recurses tests/,
-        # and bare `cyrius test` at the pinned 6.4.83 runs BOTH the .tcyr corpus and
-        # [build].test — verified locally: "298 passed, 0 failed" + "1 passed, 0 failed".
+        # and from 6.4.83 bare `cyrius test` runs BOTH the .tcyr corpus and
+        # [build].test.
         run: cyrius test
 
       - name: Audit

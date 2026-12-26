@@ -40,6 +40,10 @@
 #   scripts/agnos-qemu-smoke.sh              # boot + play + assert
 #   KEEP=1 scripts/agnos-qemu-smoke.sh       # keep the work dir for poking at
 #   SCENARIO=tick scripts/agnos-qemu-smoke.sh   # only the BK tick probe
+#   LINK_DELAY_US=40000 SCENARIO=burst scripts/agnos-qemu-smoke.sh
+#       # a slow link: packets are handed over every 40 ms, each way, and a command
+#       # takes about 70 ms. "stall" fails as inconclusive on one unless it is given
+#       # more time: STALL_WATCH_S=360 QEMU_TIMEOUT=700 was enough.
 #
 # Exit 0 if every selected scenario passes, 1 otherwise. Logs under
 # build/agnos-qemu-logs/.
@@ -53,8 +57,9 @@ AGNOS_KERNEL="${AGNOS_KERNEL:-$AGNOS_ROOT/build/agnos}"
 GNOBOOT="${GNOBOOT:-$GNOBOOT_ROOT/build/BOOTX64.EFI}"
 HOST_PORT="${HOST_PORT:-14400}"
 GUEST_PORT="${GUEST_PORT:-4000}"
-QEMU_TIMEOUT="${QEMU_TIMEOUT:-120}"
+QEMU_TIMEOUT="${QEMU_TIMEOUT:-300}"   # all scenarios together outlast two minutes
 SCENARIO="${SCENARIO:-all}"
+LINK_DELAY_US="${LINK_DELAY_US:-0}"
 
 for tool in qemu-system-x86_64 parted sgdisk mformat mmd mcopy mkfs.ext2 dd python3 strings; do
     command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: '$tool' not on PATH" >&2; exit 1; }
@@ -133,6 +138,13 @@ echo ""
 KVM_ARGS="-cpu max"
 if [ -w /dev/kvm ] && [ -z "${NO_KVM:-}" ]; then KVM_ARGS="-enable-kvm -cpu host"; fi
 
+# QEMU's own packet buffer on the guest's link; nothing on the host's network moves.
+DELAY_ARGS=""
+if [ "$LINK_DELAY_US" -gt 0 ]; then
+    DELAY_ARGS="-object filter-buffer,id=delay0,netdev=u1,interval=$LINK_DELAY_US,queue=all"
+    echo "  link:    packets handed over every $LINK_DELAY_US us, each way"
+fi
+
 LOG="$LOGS/serial.log"
 cp "$OVMF_VARS_SRC" "$WORK/vars.fd"; chmod +w "$WORK/vars.fd"
 timeout "$QEMU_TIMEOUT" qemu-system-x86_64 \
@@ -142,7 +154,7 @@ timeout "$QEMU_TIMEOUT" qemu-system-x86_64 \
     -drive "file=$IMG,format=raw,if=none,id=disk0" \
     -device "nvme,drive=disk0,serial=AGNOS-DESCENT" \
     -netdev "user,id=u1,hostfwd=tcp:127.0.0.1:$HOST_PORT-:$GUEST_PORT" \
-    -device "virtio-net-pci,netdev=u1" \
+    -device "virtio-net-pci,netdev=u1" $DELAY_ARGS \
     -serial stdio -display none -no-reboot 2>/dev/null > "$LOG" &
 QEMU_PID=$!
 

@@ -2,19 +2,185 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.8.2] — 2026-12-24
 
-### Decided — BV waits for agnos
+**On AGNOS, saves publish and one stalled client no longer freezes the server.** Both
+defects had held the 1.x line open. The first is the kernel's own repair; the second is
+fixed here. It also moves the toolchain to cyrius 6.7.24, whose libraries let several
+workarounds go. An AGNOS server needs a kernel of **1.57.17 or later**.
 
-BV is the defect where, on a real AGNOS kernel, no save after character creation is ever
-published, because agnos's ext2 `rename#31` cannot replace an existing file. descent keeps
-ADR 0006's atomic `.tmp` + rename publish and adds **no AGNOS-only workaround**: unlink then
-rename, and rewrite in place, each open a crash window in which a player record is gone or torn.
-The issue is filed in agnos as
-`docs/development/issues/2026-11-02-ext2-rename-cannot-replace-loses-every-descent-save.md`,
-beside the existing hapi issue for the same gap. It includes the measured evidence and the
-confirm step (`SCENARIO=persist scripts/agnos-qemu-smoke.sh`). BV stays open and still blocks
-the 1.x gate.
+### Fixed — on AGNOS, one client that stopped reading froze every other player (BJ)
+
+AGNOS has no non-blocking sockets: a plain write waits until the client has acknowledged every
+byte, for up to 30 s, and this server has one thread. It reproduced on a real kernel for the
+first time (agnos 1.58.2 under QEMU): with one client leaving its output unread, another player
+got no reply in the 45 s the probe waited.
+
+The queue now goes out through `session_send`, which uses the timed send agnos has offered since
+1.57.13. Each flush first sends what can leave at once, then waits at most 20 ms, once, and not
+at all for a client that already owes bytes. Then the server moves on, and what has not left stays
+in the client's queue.
+
+**A client that is only slow loses nothing by that.** AGNOS keeps one segment in flight per
+connection, so on a slow link most of a long reply is still queued when the server moves on, and the
+queue holds 4,096 bytes: the next command's answer would not fit behind it. Two rules see to it:
+
+- **A session that owes output has its next commands held** until that output has gone.
+- **A closing session gets up to 5 s to take what it is owed.** After `quit`, an idle timeout or a
+  refused login the farewell leaves the queue before the connection is closed, and nothing typed
+  after `quit` runs. The server's own shutdown gives everyone the same, after the saves. What
+  becomes of output that has left the queue is the next section but one.
+
+| Same probe, agnos 1.58.2 under QEMU | 1.8.1 | 1.8.2 |
+|---|---|---|
+| Another player's slowest reply, once the stalled client's output had backed up | none in 45 s | 0.014 and 0.031 s, two runs, 59 replies each |
+| The stalled client's 12,000 room descriptions, when it reads again | — | all, none missing |
+| 40 room descriptions asked for in one burst, over a round trip of 10, 70 and 110 ms | 40, 40, 40 | 40, 40, 40 |
+| Ten commands and `quit` in one burst, same three | all, and the farewell | all, and the farewell |
+
+What the rules do not cover is unchanged: up to eight commands of one client run before its output
+is sent, and their answers share those 4,096 bytes with whatever others send it in the meantime
+(chat, the combat tick). What does not fit is dropped.
+
+### Fixed — a client that read late or hung up early lost its answers, on Linux too
+
+The two rules above hold for both event loops, and on Linux they repair something older.
+
+- **Reading late.** A client that asked for 40,000 room descriptions and only then began to read got
+  4,944 of them from 1.8.1. It gets all 40,000. While it is behind, its waiting commands do not keep
+  the loop awake (0.00 s of CPU over 3 s), and if it never reads it goes idle like any other client.
+- **Hanging up early.** A client that sends its commands and closes its sending half, as
+  `printf … | nc` does, was dropped with its answers still queued. A login, 20 `look`s and `quit`
+  sent that way got at most 9 of the 21 room descriptions from 1.8.1, and no farewell. Now it gets
+  all of them and the farewell, and is closed after that.
+
+### Fixed — closing a connection took back what had been sent, on Linux
+
+Linux answers a close with a reset when the client's input has not all been read, or when more of it
+comes in afterwards, and a reset throws away what the client's machine has not been given yet. So
+`quit` with enough commands behind it lost its answers and its farewell. Holding the commands of a
+client that is behind, as above, leaves them unread, so without this repair an idle timeout and a
+shutdown would have lost most of it in the same way.
+
+The server now ends a connection in three steps. It says that nothing more will be sent, so the
+client reads the rest and then the end. It throws away what the client still sends. And it closes the
+socket when the client hangs up, or after 5 s, looked at once a tick. At most 64 sockets are kept
+that way. If more are closing, the oldest is closed early. A shutdown waits, for up to 5 s, until
+every client's machine has confirmed what it was sent.
+
+| Room descriptions received, by a client that reads late, x86_64 | 1.8.1 | 1.8.2 |
+|---|---|---|
+| 300 asked for, `quit`, then 3,000 more; read 1.5 s later | 8 to 14, no farewell, a reset | all 300, the farewell and a proper end |
+| The same over a round trip of 70 ms | 8, no farewell, a reset | the same |
+| 20,000 asked for, then an idle timeout | 5,391 to 5,393, no idle line | 5,392 to 5,400 and the idle line |
+| 20,000 asked for, then SIGTERM | 5,385 to 5,393 | 5,392 to 5,400 |
+| 200,000 asked for over a round trip of 70 ms, then SIGTERM | 14, a reset | 5,376 |
+
+In the last three rows the client gets what the kernel's buffers held when the server ended the
+connection. The server never got to the rest of its commands, because it had not taken the answers
+to the ones before. A client that has not taken everything within those 5 s can still lose the rest.
+
+On AGNOS, which cannot end one direction only, the server reads and throws away what is waiting and
+then closes. With agnos 1.58.2 under QEMU, on a virtual link of its own to the Linux client, `quit`
+with 3,000 commands behind it ends properly, at no added delay and at a round trip of 70 ms.
+
+### Fixed — AGNOS saves publish after character creation (BV), by the kernel
+
+agnos 1.57.17's `rename#31` replaces an existing file, which is what ADR 0006's `.tmp` + rename
+publish needs. **descent changed nothing for it**: 1.8.1 passes the persistence check on that
+kernel too. With 1.8.2 on 1.58.2 an inventory survives `quit` and a reconnect, and the guest's
+disk holds the rewritten record with no `.tmp` beside it. The decision of 2026-11-02 stands as
+made: no AGNOS-only workaround was added, because unlink then rename, and rewrite in place, each
+open a crash window in which a record is gone or torn.
+
+### Fixed — the audit log says when it stops, and survives the outage (BN)
+
+The one-line operator warning of 1.7.21 could never fire: libro's `filestore_append` answered
+success whatever happened. libro 2.15.0 answers -1 when the record is not in the file, so a full
+or read-only disk now prints `server: AUDIT LOG IS NOT BEING WRITTEN`, once. libro itself also
+prints an `[ERROR]` line to stderr for every event it could not write. Tested by writing to
+`/dev/full` in the suite, and on a running server with a full disk and with a read-only log.
+
+- **The chain stays whole across an outage.** The event that could not be written had already
+  become the head of the chain, so the next one that reached the disk named a predecessor nobody
+  has, and a log that had merely been full read as tampered with. A refused event is taken back
+  off the chain.
+- **A damaged last record cannot silence the log.** libro 2.15.0 stores no entry that links to
+  something that is not a hash. A restart that resumed from such a tail would have had every event
+  refused; it now starts a new link instead.
+- **The first event after a crash is kept.** It used to be glued to a torn last line and lost with
+  it. That part is libro's repair, and it has a test here now.
+- **A last record that lost only its newline still counts.** The store supplies the newline before it
+  writes the next record, so the next run links to that record. Linking to the one before it, as
+  descent did, would have left two records that name the same predecessor.
+
+### Fixed — accepting a connection costs no memory that stays (AA)
+
+`Ok` has allocated nothing since cyrius 6.6.0, so the 16 bytes lost per accepted connection went
+with 1.7.23 and nobody had measured it. A new test accepts and drops connections over loopback:
+32 of them move the arena by 0 bytes. What remains of that item is a limit on the accept *rate*,
+which is on the roadmap.
+
+### Changed — cyrius pin 6.7.18 → **6.7.24**, libro 2.11.3 → **2.15.0**
+
+Resolved stack: sigil **3.14.9** (was 3.13.15), patra **1.17.3** (was 1.16.6), sakshi **2.7.1** (was
+2.5.10), bayan **1.11.7** (was 1.11.1). Both libro pins equal what the toolchain carries. `lib/`
+gains 11 files, and its 124 stdlib files are byte-identical to the 6.7.24 snapshot. No build on
+any target warns.
+
+| Best of 6 to 10 runs, alternating, on one busy host | 1.8.1 | 1.8.2 |
+|---|---|---|
+| `ident_derive`, once per login | 1,880 µs | **514 µs** |
+| Combat tick, 32 players × 64 mobs, p99 | 960 µs | **522 µs** |
+| Broadcast, 256 players in one room, p99 | 60.0 ms | **29.7 ms** |
+| Telnet parser, mixed input, per byte | 13 ns | **9 ns** |
+| Arena kept per audit event | 1,784 B | **240 B** |
+| Binary, x86_64 / AGNOS | 1,848,000 / 1,853,360 B | **1,145,264 / 1,157,416 B** |
+
+### Changed — workarounds whose cause is gone
+
+- **The clock.** `mud_now_ms()` had its own copy of the AGNOS rule (read the counter that runs
+  with interrupts off). The stdlib's `clock_now_ms()` has it since cyrius 6.6.1, so the wrapper
+  just calls it. The tick scenario passes on a real kernel.
+- **The epoll event layout.** descent declared its own `EPOLL_EVENT_SIZE`, which collided with the
+  stdlib's per-architecture constant and made the aarch64 build warn. It uses the stdlib's, and a
+  test now checks the layout against the kernel, not only against itself.
+- **Compacting a half-sent queue** moves overlapping bytes with `memmove`, not `memcpy`.
+- The suite passes on aarch64 under emulation; one test had an x86_64 syscall number in it.
+- `programs/persist_smoke.cyr` passes again. It never loaded the class table, so it stopped at
+  "FAIL class" on every run, 1.8.1's included; nothing builds it in CI.
+- **Tests no longer touch the operator's files.** The suite, two of the benches and
+  `programs/persist_smoke.cyr` saved characters into `data/players/`, and all but the suite logged to
+  `data/audit.libro`. They use `data/test-players/` and `data/test-audit.libro` now, and remove both
+  when they pass. The suite also removes the two files it used to leave in `/tmp`.
+- Three benches no longer print a zero byte in front of some of their numbers, and the rate-limit
+  test for `passwd` passes on a machine that has been up for less than ten seconds.
+
+### CI
+
+- `cyrius deps --locked` replaces a plain `cyrius deps` in both workflows: it fails when `lib/` or
+  `cyrius.lock` differs from what the tags resolve to, where a plain resolve repaired the checkout
+  and built green.
+- The toolchain installer is downloaded, then run, instead of piped into a shell.
+
+### Changed — the AGNOS smoke harness
+
+- **The stall scenario proves that there was a stall.** QEMU and the host buffer the first megabytes
+  a client leaves unread, and until those are full any server passes. The stalled client now sends a
+  `say` with every hundredth of its 12,000 `look`s. Once the bystander stops hearing them, the
+  output has backed up into the guest, and its replies from then on are the result. A run that never
+  gets there fails as inconclusive. Afterwards the client reads on, and nothing may be missing.
+- **A new `burst` scenario checks the opposite mistake:** that long replies, and a farewell with the
+  close right behind it, arrive whole.
+- **`LINK_DELAY_US` puts a slow link in between.** A local one hides that mistake.
+- The default time limit is 300 s, since all scenarios together can outlast the old 120.
+
+### Docs — the AGNOS sections describe the server as it is
+
+The README and `docs/guides/running.md` still said that nobody can log in on AGNOS and that a dead
+audit log goes unreported. Both now say what has been measured, on which kernel, and what has not:
+nothing has run on real hardware. ADR 0003 and ADR 0009 carry notes where AGNOS has changed under
+them. The roadmap drops the five items closed above and gains the accept-rate limit.
 
 ### Docs — `state.md` is the handoff
 
@@ -46,19 +212,20 @@ three checks now measure the thing they name:
   spends energy with `brace` and polls `examine me`. Only `classes_upkeep`, which only the tick
   runs, refills energy (`ENERGY_REGEN` = 3 a tick), so any rise proves a tick.
 - **BJ** timed `wr("look", 6.0)`, which always waits out its 6 s read timeout, so its `< 3.0`
-  could never pass. It now times the bystander's **first byte**. The bystander logs in before the
-  stall, and the stalled client shrinks its receive window before `connect()` and queues 2,000
-  `look`s instead of 40. A pass says so in its own text: SLIRP's host-side buffering means it
-  cannot prove the guest's send window filled.
+  could never pass. It now times the reply itself, the bystander logs in before the stall, and the
+  stalled client shrinks its receive window before `connect()`. How a stall is recognised is
+  described above.
 - **login+world** passed on any reply over 60 bytes, which a passphrase or class prompt also
   produces. It now requires the room render's `Exits:` line.
 - **persistence** printed "inventory survived logout" on FAIL as well as on PASS. A failure now
-  says the save did not publish and points at roadmap BV.
+  says the save did not publish and that the kernel may be older than 1.57.17. The check also logs
+  in afresh first: by the time it ran on a slow link, its character had been idle for too long and
+  was gone.
 
-**Verified both ways.** Against Linux the probe passes 5 / 5. With `YD_TICK_MS=600000` so the
-tick never fires, BK fails ("energy stuck at 15 for 16s — the clock looks frozen"). On agnos
-1.57.14 under QEMU, the stock `agnos-qemu-smoke.sh` now passes 4 / 5, and its one failure is
-the real defect, BV.
+**Verified both ways.** With `YD_TICK_MS=600000` so the tick never fires, BK fails ("energy stuck
+at 15 for 16s — the clock looks frozen"). On agnos 1.57.14 the corrected probe passed all but
+persistence, which was the real defect, BV. On 1.58.2 all eight checks pass with 1.8.2, on a local
+link and with a 70 ms round trip, and the stall check fails with 1.8.1 on both.
 
 ## [1.8.1] — 2026-11-02
 

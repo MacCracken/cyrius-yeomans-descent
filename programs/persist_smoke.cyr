@@ -28,6 +28,7 @@ include "src/persist.cyr"
 # built anyway — they were unreachable — but every run printed 12
 # "undefined function" warnings, which buries any real one.
 include "src/server.cyr"
+include "tests/scratch.cyr"
 
 # Session shim for the smoke run: the SS_SIZE block plus a name buffer,
 # both fl_alloc'd the way session_new does. The rx/tx/line buffers stay
@@ -52,9 +53,13 @@ fn mk_session(nm, nl): i64 {
 # newer-schema check, which only runs once the record already verifies.
 fn main(): i64 {
     alloc_init();
+    scratch_begin();
     persist_init();
     world_load_rooms("data/zones/hub.rooms.cyml");
     var objc = world_load_objs("data/zones/hub.objs.cyml");
+    # A restored record's class is looked up in the class table, so
+    # without one every record comes back with no class.
+    if (world_load_classes("data/classes.cyml") <= 0) { println("FAIL classes"); return 1; }
 
     # --- build a character with stats, a room, and an inventory item ---
     var s = mk_session("SmokePlayer", 11);
@@ -130,6 +135,7 @@ fn main(): i64 {
 
     println("");
     println("SMOKE PASS — save/reload round-trip + auth + tamper all hold.");
+    scratch_end();
     return 0;
 }
 

@@ -180,7 +180,8 @@ below on a current server can read a **legitimate failure as tampering**:
   generation, storage, rotation and compromise story.
 - **Time-based rotation (daily segments).** Rejected: it makes the disk bound a
   function of traffic rather than a constant, and it depends on a wall clock that
-  is documented as frozen on one of the two supported targets.
+  is documented as frozen on one of the two supported targets. *(It was then; the
+  AGNOS clock runs since cyrius 6.6.1. The first reason stands.)*
 - **Compressing sealed segments.** Deferred, not rejected. It is orthogonal and
   composes with this design; it just is not the bound.
 

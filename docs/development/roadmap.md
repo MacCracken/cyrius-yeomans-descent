@@ -1,6 +1,6 @@
 # cyrius-yeomans-descent — Roadmap
 
-> **Last Updated**: 2026-11-02 (v1.8.1)
+> **Last Updated**: 2026-12-24 (v1.8.2)
 >
 > **Future-facing only.** It covers what is left on the 1.x line, the 2.0.0
 > milestones, and a backlog for after 2.0. Shipped work is in
@@ -21,11 +21,9 @@ In the order it should happen.
 
 | # | Next | What | Blocks |
 |---|---|---|---|
-| **1** | [**BV** — AGNOS saves never publish](#bv--on-a-real-agnos-kernel-no-save-after-character-creation-is-ever-published) | Every save after character creation fails, so every AGNOS player loses all progress. The kernel's ext2 `rename` cannot replace a file. **Decided: wait for agnos.** The issue is filed there; descent adds no workaround | the 1.x gate |
-| **2** | [BJ · AA](#the-agnos-lib-conversation--bj-aa) | One upstream conversation about what vendored `lib/` owes the AGNOS target. These are decisions, not patches | the 1.x gate |
-| **3** | [1.8.x in-repo work](#18x--in-repo-work) | The instruments gate re-run #6 needs, plus small fixes (AB, H, CI `--locked`, binary size) | re-run #6 |
-| **4** | [Gate re-run #6](#gate-re-run-6) | After 1–3. Must come back with no critical or high finding | the 1.x gate |
-| **5** | [2.0.0](#milestones--the-20-line) | M14 contract + schema v2 · M15 zone registry · M16 progression · broadcast fan-out (K) · donation bin (Q) · loot ceiling (BT) | — |
+| **1** | [1.8.x in-repo work](#18x--in-repo-work) | The instruments gate re-run #6 needs, plus smaller items (an accept-rate limit, AB, H, binary size) | re-run #6 |
+| **2** | [Gate re-run #6](#gate-re-run-6) | After 1. Must come back with no critical or high finding | the 1.x gate |
+| **3** | [2.0.0](#milestones--the-20-line) | M14 contract + schema v2 · M15 zone registry · M16 progression · broadcast fan-out (K) · donation bin (Q) · loot ceiling (BT) | — |
 | — | [Backlog](#backlog--after-200) | M17–M23, Joshua, deferred and unclaimed features | reorganised when 2.0.0 ships |
 
 **The minimum credible 2.0 is M14 + M15 + M16**: the contract, the content
@@ -45,102 +43,37 @@ it came back with **zero highs**, the first time in seven sweeps. 1.7.21 closed
 ten of #5's twelve findings. The QEMU harness built in that same release then
 found **BU**: nobody could log in on a real AGNOS kernel.
 
-**BU no longer reproduces (measured 2026-11-02).** On agnos 1.57.14 under QEMU,
-both 1.8.0 and 1.8.1 create a character, verify it on reconnect, and run the
-tick. The cause of the fix is not attributed: it lies somewhere between the
-July kernel and libs and today's, and 1.8.1's bump is not it. With login
-working, the first real-kernel persistence test immediately found **BV**.
+**None of the known highs is open.** BU stopped reproducing with agnos 1.57.14 (what
+fixed it was never established). The other two needed the kernel, agnos has released
+what they waited for, and 1.8.2 was measured on it: agnos 1.58.2 under QEMU, all
+eight checks of `scripts/agnos-qemu-smoke.sh`.
 
-**So the gate is still blocked by one target, through code this repo does not
-own.**
+- **BV**, saves that never published after character creation: agnos 1.57.17's
+  `rename#31` replaces an existing file. An inventory survives `quit` and a
+  reconnect, and no `.tmp` is left beside a record. descent changed nothing for it.
+- **BJ**, one stalled client freezing every player: it reproduced for the first time
+  on a real kernel (a bystander got nothing for the 45 s the probe waited), and
+  1.8.2 sends with a ceiling of its own, which agnos has offered since 1.57.13. A
+  client that is only slow loses nothing: its commands wait while it owes output, and
+  it is not closed on it. Checked up to a round trip of 110 ms.
+- **AA**, 16 bytes lost per accepted connection: `Ok` has allocated nothing since
+  cyrius 6.6.0, and a test now measures 0 bytes over 32 connections. What is left of
+  it is the accept-rate limit below.
+
+The gate itself has not been re-run, so it is still open. **An AGNOS deployment needs
+a kernel of 1.57.17 or later**, and nothing has run on real hardware.
 
 **There is a policy option, and it should be taken deliberately or not at all:**
-scope AGNOS out of the 1.x gate. The case against it: item T (1.7.8) was an
+scope AGNOS out of the 1.x gate. Nothing asks for it while no AGNOS high is open; it
+is here for what #6 may find. The case against it: item T (1.7.8) was an
 AGNOS-only defect rated high and closed as high, and
 [`running.md`](../guides/running.md) has advertised AGNOS as a supported
 deployment since 1.1.0. If the call is made, it belongs in ADR 0007 as a contract
 change, not in a sweep verdict.
 
-### BV — on a real AGNOS kernel, no save after character creation is ever published
-
-*(high — found 2026-11-02 by the first real-kernel persistence test)*
-
-- **What breaks.** A player creates a character, picks up an item and quits. On
-  reconnect the passphrase verifies and they get "Last seen moments ago", but the
-  inventory is empty. **Every save after the first fails**: quit, the autosave
-  sweep, the login stamp. So every AGNOS player keeps only their creation-time
-  record and loses all progress.
-- **Measured** on agnos 1.57.14 under QEMU, with both 1.8.0 and 1.8.1. The guest's
-  disk afterwards holds `agnosone.cyml` from creation, with **`agnosone.cyml.tmp`
-  stranded beside it**. The audit log records `save.fail.disconnect` and
-  `save.fail.sweep`; the serial console says nothing, and the player is told
-  nothing. The same probe on Linux keeps the item.
-- **Where.** `player_save` writes `<name>.cyml.tmp` and then calls `file_rename`
-  over the existing record (ADR 0006's crash-safe publish). On AGNOS that is
-  `rename#31`, and the kernel's `ext2_rename` **refuses an existing
-  destination**: *"rename-replace is a follow-on bite"*
-  (`../agnos/kernel/core/ext2.cyr`, since 2026-05-26). A brand-new record
-  publishes, because its target does not exist yet; no rewrite ever does.
-- **Whose code.** The kernel's. agnos tracks the gap as
-  `docs/development/issues/2026-10-28-ext2-rename-cannot-replace-an-existing-file.md`,
-  filed from hapi. **descent's own issue is filed beside it** as
-  `docs/development/issues/2026-11-02-ext2-rename-cannot-replace-loses-every-descent-save.md`,
-  with this evidence and the confirm step.
-- **Why no earlier pass saw it.** Re-run #5 reported "AGNOS persistence works end
-  to end" under the mirshi translator, which forwards `rename` to Linux. BU then
-  blocked every real-kernel login until now.
-- **Decided (2026-11-02): wait for agnos to repair `rename#31`.** descent keeps
-  ADR 0006's atomic `.tmp` + rename publish and adds no AGNOS-only path. Unlink
-  then rename, and rewrite in place, each open a crash window in which a record
-  is gone or torn; hapi declined the same two.
-- **What closes it here:** once agnos ships rename-replace, run
-  `SCENARIO=persist scripts/agnos-qemu-smoke.sh` against that kernel. The
-  persistence round-trip must pass, and with `KEEP=1` no `<name>.cyml.tmp` may be
-  stranded under `data/players/`.
-
-### The AGNOS lib/ conversation — BJ, AA
-
-Both land in vendored `lib/` (off-limits here) plus the agnos kernel. Take them
-upstream together; BV's issue is already there.
-
-#### BJ — one stalled client freezes the whole AGNOS server
-
-*(high — a decision, not a patch)*
-
-- `session_drain` treats only `-11` (Linux `EAGAIN`) as would-block. On AGNOS,
-  `sys_write` on a socket is the blocking `sock_send` (#48), which has no EAGAIN.
-  So a full send window parks the single-threaded loop. Measured under emulation:
-  a bystander's `look` went from 0.000 s to **15.7 s**.
-- The read half already has its AGNOS branch (`session_on_readable_max`); the
-  write half never got one.
-- **Why it waits.** agnos exposes **no non-blocking send primitive**. Any fix here
-  would be written against an API nobody has agreed to.
-- **Not reproduced on a real kernel yet.** On 2026-11-02 a bystander behind an
-  unread client answered in 0.003 s with 400 queued `look`s, on both 1.8.0 and
-  1.8.1. With 2,000 (over 1 MB of output) and the stalled client's receive
-  window shrunk to 4 KB, the first byte came at 0.000 s. That does not clear BJ:
-  SLIRP buffers on the host side, so the guest's send window may never have
-  filled. The code path is unchanged. Re-run #6 needs a probe that provably fills
-  the window, for example by counting the bytes the guest accepted before the
-  stall, or a transport without SLIRP between the client and the guest.
-
-#### AA — every accepted connection costs 16 bytes, forever
-
-*(medium — a decision, not a patch)*
-
-- `sock_accept` returns `Ok(cfd)`, and the payload is boxed with a bump
-  `alloc(16)` in `lib/net.cyr`, on both arms. With no free, that is ~5.7 MB/hour
-  at 100 connections/s, reachable before a single byte is read.
-- **Descent's lever is the count:** either a non-allocating accept upstream, or an
-  accept-*rate* bound here. `MAX_SESSIONS` and `ACCEPT_BACKOFF_TICKS` bound
-  concurrency and accept errors, not the cumulative count.
-- **Decide alongside it:** 256 silent sockets refuse legitimate connections (13 of
-  14 probes in re-run #4) and refill as the 30 s reaper collects them. That is the
-  same missing rate limit.
-
 ### 1.8.x — in-repo work
 
-Everything here is fixable in this repo today, listed worst first. The first four
+Everything here can be done in this repo today, listed worst first. The first four
 are the instruments re-run #6 needs.
 
 - **The conservation invariant.** Assert `world + offline == authored` per object
@@ -156,9 +89,18 @@ are the instruments re-run #6 needs.
 - **Land the forged-signature harness.** It was built twice as a ~150-line
   throwaway in re-run #5 and produced BQ. It is the only way to test ADR 0004's
   stated threat model: the player owns the key their record is signed with.
-- **Audit-chain self-hash verification.** #5 checked linkage only. Also decide how
-  descent's own resume treats a **torn final record**. From 2.11.3, libro's
-  verifiers reject one; descent's boot path does not call them.
+- **Audit-chain self-hash verification.** #5 checked linkage only. There is still no
+  command or script that verifies an operator's log, segments included. Two things
+  are known for whoever builds it. libro changed what an entry's hash covers in 2.8.11
+  and 2.8.12, so records written before descent 1.7.23 link but do not verify: in the
+  development tree's own live log, the first 259. And a torn or damaged last
+  record is handled since 1.8.2: the next run links to the last whole record, which
+  can be one that lost only its newline, or starts a new link if the last hash is
+  not one.
+- **A limit on the accept rate.** 256 silent sockets refuse legitimate connections (13
+  of 14 probes in re-run #4) and refill as the 30 s reaper collects them.
+  `MAX_SESSIONS` and `ACCEPT_BACKOFF_TICKS` bound concurrency and accept errors, not
+  arrivals. Per address or overall, and how many, is a decision.
 - **AB — refuse each untracked Telnet option once per session.**
   `telnet_respond_refuse` answers every `IAC DO <x>` for an untracked option, so N
   repeats buy N replies. 1.7.9 made the reply atomic and the queue bounds it, so
@@ -168,24 +110,24 @@ are the instruments re-run #6 needs.
 - **H — finish mutation-checking the pre-1.6.7 guards.** About 17 guards landed in
   1.6.0–1.6.6. Six were mutation-tested, and the two that came back uncovered (F, G)
   got tests in 1.7.3. **About 11 have never been checked.** *(low, test debt)*
-- **CI: `cyrius deps --locked`.** CI's resolve step is a plain `cyrius deps`.
-  `--locked` (cyrius 6.7.6+) resolves the tags, writes nothing, and fails naming
-  each file that differs. That would make CI catch the lib/ divergence that 1.7.22
-  and 1.7.24 each found by hand. It passes on the committed tree at 1.8.1.
-- **Binary size.** 1.8.1 grew 41.6% (1.85 MB), and 57% even under `CYRIUS_DCE=1`
-  (795 KB). Decide whether release builds use DCE. Attribute the growth between
-  bayan 1.11 and the 6.7.18 compiler; that A/B needs moving the pin, because
-  `cyrius build` re-vendors declared stdlib leaves.
-- **`EPOLL_EVENT_SIZE` is declared twice.** `src/server.cyr`'s enum member shadows
-  the stdlib `const` added in 6.7.12. Neither target warns and the values agree
-  where it matters; use the stdlib's or rename it. *(hygiene)*
+- **Binary size.** Decide whether release builds use `CYRIUS_DCE=1`: 327,032 B instead of
+  1,145,264 on x86_64, 326,856 instead of 1,157,416 on AGNOS. The growth that raised
+  the question at 1.8.1 (1,848,000 B) is gone by itself.
+- **The AGNOS loop on epoll.** *(optional)* Since agnos 1.57.17 epoll can watch a
+  socket and its wait takes a timeout, so the second driver
+  ([ADR 0003](../adr/0003-single-thread-event-loop-concurrency.md)) could go back to
+  being the first one. The poll loop works; what it costs is a wake-up every 20 ms
+  and every rule written twice.
+- **Re-measure the charge table.** *(optional)* `ident_derive` costs 514 µs
+  where 1.8.1's libraries took 1,880 on the same busy host, and signing fell about as
+  much, so the charges in `src/session.cyr` (1,750 µs for a derive) are now
+  generous. Safe as they are: the loop stops earlier than it has to.
 
 ### Gate re-run #6
 
-Run it after the AGNOS conversation and the instruments above. Use the same
-protocol as #4 and #5: finders in isolated worktrees, required to build and run,
-each attacked by an independent skeptic told to default to REFUTED. Aim it at
-what #5 could not reach:
+Run it after the instruments above. Use the same protocol as #4 and #5: finders in
+isolated worktrees, required to build and run, each attacked by an independent
+skeptic told to default to REFUTED. Aim it at what #5 could not reach:
 
 - **A real AGNOS kernel**, using the harness that has existed since 1.7.21 (the
   kernel needs `BENCH_CONNECT_SELFTEST=1`; agnos's `scripts/build.sh` can run
@@ -358,9 +300,9 @@ M14)*
 - **Do not subtract tick-body cost from the drift allowance.** That was proposed
   during 1.7.0 and is refuted in
   [ADR 0001](../adr/0001-tick-based-combat-over-cooldowns.md).
-- **The highest-leverage change is a sigil release:** `ed25519_verify` costs ~4.7×
-  its own sign. Descent's own job is to avoid calling verify when the answer
-  cannot matter, which 1.7.0 did.
+- **The sigil release this waited for has happened:** `ed25519_verify` cost ~4.7× its
+  own sign when this was written and costs ~1.6× with sigil 3.14.9. Descent's own job
+  is to avoid calling verify when the answer cannot matter, which 1.7.0 did.
 
 **Q — the donation bin.** *(needs a zone field and a cap, both frozen by ADR
 0007)*

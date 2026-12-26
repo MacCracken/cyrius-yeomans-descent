@@ -6,8 +6,8 @@
 #
 # Each accepted client gets a heap-allocated Session (see session.cyr)
 # whose pointer is the epoll user-data tag. The fd is registered for
-# EPOLLIN immediately; EPOLLOUT is added on demand via session_set_out
-# whenever a write would block, and removed when the tx queue drains.
+# EPOLLIN immediately; session_set_out swaps that for EPOLLOUT whenever a
+# write would block, and back when the tx queue drains.
 
 # === Constants ===
 
@@ -51,56 +51,24 @@ enum ServerConst {
     #endif
     # How many ticks the listener stands down after a real accept error.
     ACCEPT_BACKOFF_TICKS = 4;
-    # H1 (1.6.14) — the epoll_event layout, PER ARCHITECTURE.
-    #
-    # This was a bare `12` with the data read at `+4`, which is the x86_64
-    # *packed* layout only. aarch64 Linux leaves the struct unpacked: 16 bytes
-    # with the u64 at offset 8. So on ARM the loop would have read a session
-    # pointer out of the wrong bytes and dereferenced it.
-    #
-    # The stdlib already knows this — `epoll_event_new` has separate x86_64 and
-    # aarch64 versions and the aarch64 one carries a comment explaining the
-    # split. Descent used that helper to WRITE events and then hardcoded its own
-    # constants to READ them back, so the write path was portable and the read
-    # path was not. These two constants are the read path's half of the same
-    # fact, and `_ev_scratch` below is what keeps the two in step.
-    EPOLL_EVENT_SIZE = 12;
-    EPOLL_DATA_OFF   = 4;
 }
 
-# aarch64 Linux: unpacked 16-byte epoll_event, data at +8. Overrides the
-# x86_64 values above. Kept adjacent to them so the two cannot drift apart.
-#ifdef CYRIUS_ARCH_AARCH64
-enum EpollArch64 {
-    EPOLL_EVENT_SIZE_A64 = 16;
-    EPOLL_DATA_OFF_A64   = 8;
-}
-#endif
-
-# Tags discriminating epoll user-data values. Listener + signalfd carry
-# these literal tags; per-session events carry the Session pointer
-# (heap addresses are always > both literals).
+# Tags discriminating epoll user-data values. Listener, signalfd and the sockets
+# that are being closed (conn_close) carry these literal tags; per-session events
+# carry the Session pointer (heap addresses are always > all of them).
 enum FdTag {
     TAG_LISTENER = 1;
     TAG_SIGNAL   = 2;
+    TAG_LINGER   = 3;      # + the place in g_linger_fd, so 3 to 66
+    TAG_SESSION  = 67;     # from here on it is a pointer
 }
-
-#ifdef CYRIUS_TARGET_AGNOS
-# agnos's syscall peer defines no epoll event-mask constants (epoll there
-# watches only signalfd/timerfd, and sys_epoll_ctl is 3-arg — no event struct).
-# descent's agnos poll loop never epoll-watches sockets, but dispatch_session's
-# shared `events & EPOLLIN` test still needs the bit defined to compile + read.
-enum AgnosEpollCompat {
-    EPOLLIN  = 1;
-    EPOLLOUT = 4;
-}
-#endif
 
 # === fcntl helper — set O_NONBLOCK on an fd ===
 fn set_nonblock(fd): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    # agnos sockets are inherently non-blocking — sock_accept#57 / sock_recv#49
-    # never park, and there is no fcntl in the frozen 0–59 syscall surface. No-op.
+    # agnos has no non-blocking mode to switch on. sock_accept#57 / sock_recv#49
+    # never park; a plain send DOES, which is why the tx queue goes out through
+    # session_send (session.cyr). No-op.
     return 0;
     #else
     var flags = syscall(SYS_FCNTL, fd, 3, 0);                # F_GETFL
@@ -129,26 +97,26 @@ fn install_signal_fd(): i64 {
 
 # === Epoll registration helpers ===
 
-# Register `fd` for EPOLLIN, tagging its events with `data_tag` — a literal
-# FdTag for the listener / signalfd, or the Session pointer for a client.
-# Read-arming only; EPOLLOUT is added later on demand by session_set_out.
-# The epoll_event stride and data offset for THIS target. Both the reader (the
-# dispatch loop) and the writer (ev_scratch) go through these, so a layout that
-# is right for one is right for the other by construction — which is exactly what
-# was not true before H1.
+# H1 (1.6.14) — the epoll_event stride and data offset for THIS target. Both the
+# reader (the dispatch loop) and the writer (ev_scratch) go through these, so a
+# layout that is right for one is right for the other by construction — which is
+# exactly what was not true before H1: the loop read with x86_64's packed layout
+# (12 bytes, data at 4) on every target, and aarch64's is 16 bytes with the data
+# at 8.
+#
+# 1.8.2 — the stride is the stdlib's per-architecture constant. descent used to
+# declare its own under the same name, and from cyrius 6.7.12 the two collided:
+# the aarch64 build warned that the last definition wins.
 fn epoll_ev_size(): i64 {
-    #ifdef CYRIUS_ARCH_AARCH64
-    return EPOLL_EVENT_SIZE_A64;
-    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 12;                 # its {u32 mask; u64 target}; the poll loop reads none
+    #else
     return EPOLL_EVENT_SIZE;
-}
-# Byte offset of the u64 tag inside an epoll_event on this target.
-fn epoll_data_off(): i64 {
-    #ifdef CYRIUS_ARCH_AARCH64
-    return EPOLL_DATA_OFF_A64;
     #endif
-    return EPOLL_DATA_OFF;
 }
+# Byte offset of the u64 tag inside an epoll_event: it is the last field on every
+# target.
+fn epoll_data_off(): i64 { return epoll_ev_size() - 8; }
 
 # H2 (1.6.14) — ONE reusable event struct, not one per call.
 #
@@ -174,25 +142,30 @@ fn ev_scratch(events, data): i64 {
 
 # Register `fd` for EPOLLIN, tagging its events with `data_tag` — a literal
 # FdTag for the listener / signalfd, or the Session pointer for a client.
-# Read-arming only; EPOLLOUT is added on demand by session_set_out.
+# Read-arming only; session_set_out swaps it for EPOLLOUT on demand.
 fn epoll_add_in(epfd, fd, data_tag): i64 {
     #ifndef CYRIUS_TARGET_AGNOS
     var ev = ev_scratch(EPOLLIN, data_tag);
     return sys_epoll_ctl(epfd, EPOLL_CTL_ADD, fd, ev);
     #endif
-    # agnos: never called (the poll loop sweeps g_session_head); epoll_event_new
-    # + 4-arg sys_epoll_ctl are Linux-only. Stub so the file compiles --agnos.
+    # agnos: never called (the poll loop sweeps g_session_head), and the 4-arg
+    # sys_epoll_ctl is Linux-only. Stub so the file compiles --agnos.
     return 0;
 }
 
-# Toggle EPOLLOUT on a session's fd. `armed` = 1 adds it, 0 removes it.
-# Updates the session's SS_OUT_ARMED slot; no-op if already in the
-# requested state.
+# Record whether a session owes output, and watch its fd for the matching event.
+# `armed` = 1 waits for EPOLLOUT, 0 goes back to EPOLLIN. Updates the session's
+# SS_OUT_ARMED slot; no-op if already in the requested state.
+#
+# 1.8.2 — one or the other, not both. While the session owes output its commands are
+# held back, so its input stays in the kernel, and EPOLLIN is level-triggered: it
+# would report those bytes on every pass and the loop would never sleep. HUP and ERR
+# are reported whatever the mask says, so a client that goes away is still noticed.
 fn session_set_out(epfd, s, armed): i64 {
     if (load64(s + SS_OUT_ARMED) == armed) { return 0; }
     #ifndef CYRIUS_TARGET_AGNOS
     var ev_mask = EPOLLIN;
-    if (armed == 1) { ev_mask = EPOLLIN | EPOLLOUT; }
+    if (armed == 1) { ev_mask = EPOLLOUT; }
     var ev = ev_scratch(ev_mask, s);
     sys_epoll_ctl(epfd, EPOLL_CTL_MOD, load64(s + SS_FD), ev);
     #endif
@@ -465,11 +438,12 @@ enum DrainConst {
 # at a few lines per second. That is why "just lower the count" was never the fix
 # it looked like, and why this counter has to exist alongside the meter.
 #
-# Set by drain_pending_rx to the number of sessions still holding retained bytes
-# (or still condemned) after its walk; read by both loops, which decline to sleep
-# while it is non-zero. Not a busy spin: each such pass does up to PASS_CHARGE_MAX
-# of real charged work, and it terminates because SS_RX_LEN is bounded by RX_CAP
-# and the progress clause guarantees at least one line per window.
+# Set by drain_pending_rx to the number of sessions it has to come back for: with
+# retained bytes it may run (1.8.2: not those of a session that owes output), or
+# condemned and not torn down yet for want of budget. Read by both loops, which
+# decline to sleep while it is non-zero. Not a busy spin: each such pass does up to
+# PASS_CHARGE_MAX of real charged work, and it terminates because SS_RX_LEN is
+# bounded by RX_CAP and the progress clause guarantees at least one line per window.
 var g_rx_backlog = 0;
 
 enum ChargeBudget {
@@ -534,24 +508,35 @@ fn drain_pending_rx(): i64 {
             # overshoot is exactly ONE signature per pass, because the charge is
             # consulted immediately after the first teardown and stops the rest.
             # It is a bounded, deliberate overshoot, not an unmetered path.
-            session_drain(s);
-            drop_session(g_epfd, s);
-            if (charge_stop(charge_spent(), g_charge_cap, 0) == 1) {
-                # Out of budget: leave the rest of the condemned for the next
-                # pass. They are still on the list and still condemned, and the
-                # backlog flag below keeps the loop from sleeping on them.
-                g_rx_backlog = g_rx_backlog + 1;
-                s = 0;
-                continue;
+            #
+            # 1.8.2 — unless it is still taking its farewell. This walk is also what
+            # ends that wait when its time is up, and it does not count as backlog:
+            # there is nothing to do for the session until its client answers.
+            if (session_close_due(g_epfd, s) == 1) {
+                drop_session(g_epfd, s);
+                if (charge_stop(charge_spent(), g_charge_cap, 0) == 1) {
+                    # Out of budget: leave the rest of the condemned for the next
+                    # pass. They are still on the list and still condemned, and the
+                    # backlog flag below keeps the loop from sleeping on them.
+                    g_rx_backlog = g_rx_backlog + 1;
+                    s = 0;
+                    continue;
+                }
             }
         } else {
-            if (load64(s + SS_RX_LEN) > 0) {
+            # 1.8.2 — a session that owes output is passed over and is NOT backlog:
+            # session_consume_rx_max would take nothing from it, and a loop that
+            # declined to sleep for it would spin.
+            if (load64(s + SS_RX_LEN) > 0 && load64(s + SS_OUT_ARMED) == 0) {
                 if (budget > 0) {
                     var take = budget;
                     if (take > RX_MAX_LINES) { take = RX_MAX_LINES; }
                     var fired[8];
                     session_consume_rx_max(s, take, &fired);
                     budget = budget - load64(&fired);
+                    # Its commands ran, so it is not idle, however long ago it
+                    # sent them (1.8.2; see session_on_readable_max).
+                    if (load64(&fired) > 0) { store64(s + SS_LAST_MS, mud_now_ms()); }
                     flush_session(g_epfd, s);
                     drained = drained + 1;
                 }
@@ -560,7 +545,11 @@ fn drain_pending_rx(): i64 {
                 # socket was already drained to EAGAIN, so it is no longer
                 # readable and nothing re-fires. Count it so the loop declines
                 # to sleep. (See the g_rx_backlog block below.)
-                if (load64(s + SS_RX_LEN) > 0) { g_rx_backlog = g_rx_backlog + 1; }
+                # The same for a `quit` that ran just now: its teardown is the arm
+                # above, on the next pass.
+                if (load64(s + SS_QUIT) == 1 || load64(s + SS_RX_LEN) > 0) {
+                    g_rx_backlog = g_rx_backlog + 1;
+                }
             }
         }
         s = nxt;
@@ -963,8 +952,8 @@ fn shutdown_save_all(): i64 {
     return saved;
 }
 
-# Disconnect up to IDLE_REAP_MAX sessions that have been silent past the timeout,
-# and return how many were reaped. Called once per tick from tick_step. See the
+# Say goodbye to up to IDLE_REAP_MAX sessions that have been silent past the timeout,
+# and return how many were. Called once per tick from tick_step. See the
 # block above for why the cap is not optional.
 fn sweep_idle(epfd, now_ms): i64 {
     var budget = IDLE_REAP_MAX;
@@ -973,7 +962,8 @@ fn sweep_idle(epfd, now_ms): i64 {
     while (s != 0) {
         if (budget == 0) { return reaped; }
         var nxt = load64(s + SS_NEXT);
-        if (session_is_idle(s, now_ms, g_idle_timeout_ms) == 1) {
+        # One that is on its way out already has had its goodbye.
+        if (load64(s + SS_QUIT) == 0 && session_is_idle(s, now_ms, g_idle_timeout_ms) == 1) {
             # 1.7.14 (AI) — spend the budget only on reaps that actually COST one.
             #
             # `IDLE_REAP_MAX`'s whole derivation above is "every reap is a
@@ -991,9 +981,14 @@ fn sweep_idle(epfd, now_ms): i64 {
             # H1 / M12-C shape this tree has a standing lesson about.
             var costly = session_persistable(s);
             session_appendtx_cstr(s, "\r\nIdle timeout — disconnecting.\r\n");
-            session_drain(s);
-            drop_session(epfd, s);
-            if (costly == 1) { budget = budget - 1; }
+            store64(s + SS_QUIT, 1);
+            # 1.8.2 — a client that has not taken its goodbye yet is left to
+            # drain_pending_rx, which closes it when it has, or when its time is up,
+            # and charges the save there.
+            if (session_close_due(epfd, s) == 1) {
+                drop_session(epfd, s);
+                if (costly == 1) { budget = budget - 1; }
+            }
             reaped = reaped + 1;
         }
         s = nxt;
@@ -1057,6 +1052,7 @@ fn tick_step(epfd, next_tick, now, tick_ms): i64 {
     # the tick's duration would reap a marginal session a pass early, and the
     # timeout is five minutes. Gratuitous churn in a patch release.
     sweep_idle(epfd, now);
+    linger_sweep(now);
     return tick_reschedule(next_tick, mud_now_ms(), tick_ms);
 }
 
@@ -1245,6 +1241,180 @@ fn flush_session(epfd, s): i64 {
     if (rc == 2) { session_set_out(epfd, s, 0); return 1; }
     if (rc == 1) { session_set_out(epfd, s, 1); return 1; }
     return 1;
+}
+
+# === 1.8.2 (BJ) — a session that is going away is closed when its output is out. ===
+#
+# Closing frees the tx queue, so whatever is still in it is lost: on AGNOS that was a
+# farewell behind more than one segment, for any client slower than TX_WAIT_US. So a
+# condemned session (`quit`, too many wrong passphrases, a second login, an idle
+# timeout, a client that has finished sending) stays on the list until its queue is
+# empty or CLOSE_LINGER_MS has passed. (The time is looked at when the loop comes
+# round, which on Linux can be a tick later.) It is not listened to any more
+# (session_consume_rx_max), but it is still in the world for that time, as a player
+# whose line went dead is, and it still holds its slot.
+#
+# Five seconds is twice what a full queue, three segments, needs at a round trip of
+# 800 ms. Through 1.8.1 the AGNOS server waited up to 30 s here, with every other
+# player waiting too.
+#
+# EVERY PLACE THAT CLOSES A CONDEMNED SESSION asks this first: dispatch_session_max,
+# drain_pending_rx and sweep_idle. The loops drop what dispatch_session_max tells
+# them to.
+enum CloseConst { CLOSE_LINGER_MS = 5000; }
+# Send what a condemned session is still owed, and say whether to close it now: 1
+# when nothing is owed, the socket is dead, or its time is up; 0 to come back.
+fn session_close_due(epfd, s): i64 {
+    if (flush_session(epfd, s) == 0) { return 1; }
+    if (load64(s + SS_TX_OFF) >= load64(s + SS_TX_LEN)) { return 1; }
+    var now = mud_now_ms();
+    if (load64(s + SS_CLOSE_BY) == 0) { store64(s + SS_CLOSE_BY, now + CLOSE_LINGER_MS); }
+    if (now >= load64(s + SS_CLOSE_BY)) { return 1; }
+    return 0;
+}
+
+# === 1.8.2 — a close must not take back what was sent. ===
+#
+# Closing a socket whose input has not all been read is answered with a RESET, and a
+# reset throws away whatever the kernel has not delivered yet. So does input that
+# comes in after the close. On Linux that can be megabytes, for a client that is
+# behind, and the farewell is the last of it. It is no rare case either: the commands
+# of a client that owes output wait unread in the kernel (session_consume_rx_max).
+#
+# conn_close therefore closes in three steps. It says that no more will be sent, so
+# the client reads the rest and then the end. It throws away what the client still
+# sends. And it closes the socket when the client has closed its own side, or after
+# CLOSE_LINGER_MS (looked at once a tick). The session is gone before any of this:
+# only the descriptor is left, in one of LINGER_MAX places. If they are all taken,
+# the one whose time is up soonest makes room.
+#
+# AGNOS has no way to end one direction only, and from 1.58.0 its kernel answers a
+# close over unread input the same way. What is unread is thrown away there too, and
+# then it is closed at once. That kernel has at most one segment under way, and a
+# reset for later input comes behind it, so only a segment that the network loses can
+# still be missing.
+enum LingerConst {
+    LINGER_MAX    = 64;
+    DISCARD_CAP   = 4096;
+    DISCARD_READS = 16;      # 64 kB a time: a client must not keep the loop here
+}
+var g_linger_fd[64];         # LINGER_MAX descriptors
+var g_linger_by[64];         # and when the time of each is up; 0 = a free place
+var g_discard[512];          # DISCARD_CAP bytes that nobody looks at
+
+# Throw away what has come in on `fd`. Returns 0 when nothing more can come, because
+# the client has closed its side or is gone, and 1 otherwise.
+fn conn_discard(fd): i64 {
+    var i = 0;
+    while (i < DISCARD_READS) {
+        #ifdef CYRIUS_TARGET_AGNOS
+        var n = sys_sock_recv(_agnos_fd_conn(fd), &g_discard, DISCARD_CAP);
+        if (n < 0) { return 0; }
+        if (n == 0) { return 1; }
+        #else
+        var n = sys_read(fd, &g_discard, DISCARD_CAP);
+        if (n == 0 - 11) { return 1; }         # EAGAIN: nothing more just now
+        if (n <= 0) { return 0; }
+        #endif
+        i = i + 1;
+    }
+    return 1;
+}
+
+# How many of the bytes sent on `fd` the client's machine has not confirmed yet. 0 on
+# AGNOS, which does not say.
+fn conn_unconfirmed(fd): i64 {
+    var n[8];
+    store64(&n, 0);
+    if (sys_ioctl(fd, 0x5411, &n) < 0) { return 0; }     # SIOCOUTQ
+    return load32(&n);
+}
+
+# Close a client's socket. Used instead of sock_close wherever something may have been
+# sent on it, which is every session (session_free).
+fn conn_close(fd): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    conn_discard(fd);
+    return sock_close(fd);
+    #else
+    if (sock_shutdown(fd, 1) != 0) { return sock_close(fd); }     # dead already
+    var at = 0;
+    var i = 1;
+    while (i < LINGER_MAX) {
+        if (load64(&g_linger_by + i * 8) < load64(&g_linger_by + at * 8)) { at = i; }
+        i = i + 1;
+    }
+    linger_end(at);
+    store64(&g_linger_fd + at * 8, fd);
+    store64(&g_linger_by + at * 8, mud_now_ms() + CLOSE_LINGER_MS);
+    epoll_add_in(g_epfd, fd, TAG_LINGER + at);
+    return 0;
+    #endif
+}
+
+# Close the socket in place `at` for good, if there is one. (That takes it out of the
+# epoll set too: no copy of the descriptor exists.)
+fn linger_end(at): i64 {
+    if (load64(&g_linger_by + at * 8) == 0) { return 0; }
+    store64(&g_linger_by + at * 8, 0);
+    return sock_close(load64(&g_linger_fd + at * 8));
+}
+
+# Something has come in on the socket in place `at`: more input, or the end of it.
+fn linger_service(at): i64 {
+    if (load64(&g_linger_by + at * 8) == 0) { return 0; }
+    if (conn_discard(load64(&g_linger_fd + at * 8)) == 0) { linger_end(at); }
+    return 0;
+}
+
+# Close the ones whose time is up. Once a tick. (A free place is always due, and
+# linger_end leaves it alone.)
+fn linger_sweep(now): i64 {
+    var at = 0;
+    while (at < LINGER_MAX) {
+        if (now >= load64(&g_linger_by + at * 8)) { linger_end(at); }
+        at = at + 1;
+    }
+    return 0;
+}
+
+# The same courtesy for everyone at once, when the server itself is going away, for at
+# most `limit_ms`: write out what the connected sessions are owed, say that it is the
+# end, and wait until each client's machine has confirmed it. What the clients still
+# send is thrown away in the meantime, because the process that ends closes every
+# socket, and the same rule holds for that close. Returns how many had not got
+# everything at the end.
+fn sessions_flush_all(limit_ms): i64 {
+    var until = mud_now_ms() + limit_ms;
+    var owing = 1;
+    while (owing > 0) {
+        owing = 0;
+        var s = g_session_head;
+        while (s != 0) {
+            var fd = load64(s + SS_FD);
+            conn_discard(fd);
+            if (flush_session(g_epfd, s) == 1) {
+                if (load64(s + SS_TX_OFF) < load64(s + SS_TX_LEN)) {
+                    owing = owing + 1;
+                } else {
+                    sock_shutdown(fd, 1);
+                    if (conn_unconfirmed(fd) > 0) { owing = owing + 1; }
+                }
+            }
+            s = load64(s + SS_NEXT);
+        }
+        # Those that were closed a moment ago are in the same position.
+        var at = 0;
+        while (at < LINGER_MAX) {
+            linger_service(at);
+            if (load64(&g_linger_by + at * 8) != 0
+              && conn_unconfirmed(load64(&g_linger_fd + at * 8)) > 0) { owing = owing + 1; }
+            at = at + 1;
+        }
+        if (mud_now_ms() >= until) { return owing; }
+        if (owing > 0) { sleep_ms(20); }
+    }
+    return 0;
 }
 
 # === Room presence + broadcast (M3-C). ===
@@ -1588,8 +1758,8 @@ fn handle_accept(epfd, listener_fd, now_ms): i64 {
         #ifndef CYRIUS_TARGET_AGNOS
         epoll_add_in(epfd, cfd, s);
         #endif
-        # agnos: sockets can't be epoll-watched; session_list_push alone enrolls
-        # the conn — the poll loop's per-session recv sweep services it.
+        # agnos: session_list_push alone enrolls the conn — the poll loop's
+        # per-session recv sweep services it.
         session_list_push(s);
         g_session_count = g_session_count + 1;
         # Opening Telnet salvo (IAC WILL ECHO / WILL SGA) ahead of any
@@ -1641,12 +1811,17 @@ fn dispatch_session_max(epfd, s, events, now_ms, maxlines, out_fired): i64 {
     # Placed before the drop checks below so a departing player's goodbye still
     # reaches onlookers even when this session is about to be torn down.
     flush_dirty_sessions();
-    if (alive == 0) { return 0; }
-    var ok = flush_session(epfd, s);
-    if (ok == 0) { return 0; }
-    # The `quit` verb (M2) queued its goodbye above; flush_session just
-    # drained it, so now we can tear the session down.
-    if (load64(s + SS_QUIT) == 1) { return 0; }
+    # 1.8.2 — a client that has finished SENDING may still be reading (`printf … | nc`
+    # half-closes), so it is not dropped on the spot: it leaves once everything it
+    # sent has been answered. If it is gone altogether, a flush fails and says so.
+    if (alive == 0 && load64(s + SS_RX_LEN) == 0) { store64(s + SS_QUIT, 1); }
+    # The `quit` verb (M2) queued its goodbye above. Tear the session down once that
+    # is out, and not before (1.8.2).
+    if (load64(s + SS_QUIT) == 1) {
+        if (session_close_due(epfd, s) == 1) { return 0; }
+    } else {
+        if (flush_session(epfd, s) == 0) { return 0; }
+    }
     if ((events & 0x18) != 0) { return 0; }   # HUP | ERR
     return 1;
 }
@@ -2018,7 +2193,8 @@ fn cmd_serve(port): i64 {
             # target and not its sibling is the shape six consecutive sweeps have
             # found. One verb, both loops, same exit block.
             if (g_shutdown_requested == 1) { stop = 1; }
-            if (data > TAG_SIGNAL) {
+            if (data >= TAG_LINGER && data < TAG_SESSION) { linger_service(data - TAG_LINGER); }
+            if (data >= TAG_SESSION) {
                 var keep[8];
                 budget = event_batch_step(epfd, data, ev_mask, mud_now_ms(), budget, &keep);
                 if (load64(&keep) == 0) {
@@ -2069,9 +2245,10 @@ fn cmd_serve(port): i64 {
     sys_close(sigfd);
     #endif
     #ifdef CYRIUS_TARGET_AGNOS
-    # agnos: epoll watches only signalfd/timerfd (never sockets) and epoll_wait
-    # is 3-arg (no timeout) — so the epoll socket-multiplexer can't be used.
-    # Instead, a sleep_ms-paced poll loop: each pass drains pending accepts
+    # agnos: before kernel 1.57.17 epoll could not watch a socket and epoll_wait
+    # took no timeout, so the epoll socket-multiplexer could not be used. Both
+    # exist now; this loop predates them and still runs on either kernel. It is a
+    # sleep_ms-paced poll loop: each pass drains pending accepts
     # (sock_accept#57 is non-blocking), sweeps every session for readable bytes
     # (sock_recv#49 non-blocking — see session_on_readable's agnos branch), then
     # runs the combat tick on its absolute 2.5 s schedule. No signalfd —
@@ -2130,6 +2307,9 @@ fn cmd_serve(port): i64 {
     shutdown_save_all();            # 1.7.11 — see below. BEFORE the audit flush.
     # 1.7.1 — a tally that never reaches the log is a flood nobody can see.
     audit_flush_all();
+    # 1.8.2 — last, because it is the only step here that can wait, and a kill that
+    # comes in that time must find everything on disk already.
+    sessions_flush_all(CLOSE_LINGER_MS);
     sock_close(lfd);
     return 0;
 }

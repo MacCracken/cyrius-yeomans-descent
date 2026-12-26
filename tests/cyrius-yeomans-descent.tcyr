@@ -24,6 +24,7 @@ include "src/persist.cyr"
 # built anyway, but every run printed 12 "undefined function" warnings —
 # noise that would hide a real one.
 include "src/server.cyr"
+include "tests/scratch.cyr"
 
 # Feed a byte and assert the returned TelEvent.
 fn feed_is(ts, b, want_ev, name): i64 {
@@ -854,7 +855,7 @@ fn test_reset(): i64 {
     #
     # 1.7.16 (AM) — THIS ASSERTION HAS A PRECONDITION IT DID NOT HAVE BEFORE. The
     # reset ceiling now counts objects held by players who are not connected, so
-    # whether a spawn happens depends on `data/players`. Zeroed explicitly for
+    # whether a spawn happens depends on the records on disk. Zeroed explicitly for
     # this id, and restored afterwards, rather than left to whatever records
     # earlier groups left behind — which is exactly how this test came to pass
     # under `cyrius test` and FAIL under `cyrius audit`, the two differing only in
@@ -1948,6 +1949,20 @@ fn test_state_integrity(): i64 {
       "a torn trailing record is ignored");
     assert_eq(_audit_last_hash("no newline here", 15), 0, "no complete record yields nothing");
 
+    # 1.8.2 — one that lost ONLY its newline is whole: the next append gives it one,
+    # and from then on every reader counts it.
+    var cut = "{\"hash\":\"good0000\"}\n{\"hash\":\"second11\",\"hash_algorithm\":\"sha256\"}";
+    assert_eq(str_eq_cstr(_audit_last_hash(cut, strlen(cut)), "second11"), 1,
+      "a last record that lost only its newline is the one to resume from");
+    assert_eq(str_eq_cstr(_audit_last_hash(cut, strlen(cut) - 1), "good0000"), 1,
+      "...and one byte shorter it is torn");
+    var first = "{\"hash\":\"first000\"}";
+    assert_eq(str_eq_cstr(_audit_last_hash(first, strlen(first)), "first000"), 1,
+      "...the only record of a log included");
+    var brace = "{\"hash\":\"good0000\"}\n{\"id\":\"x\",\"details\":\"{}";
+    assert_eq(str_eq_cstr(_audit_last_hash(brace, strlen(brace)), "good0000"), 1,
+      "a line torn after a brace of its own is not whole");
+
     return 0;
 }
 
@@ -2519,6 +2534,7 @@ fn test_tick_coalescing(): i64 {
     var cap = 1048576;
     var buf = alloc(cap);
     var n = file_read_all(path, buf, cap);
+    xunlink(path);
     assert(n > 0, "the sink captured the tick's output");
     assert_eq(_count_occurrences(buf, n, "[ hp "), E,
       "every session's own condition line survived the tick");
@@ -2558,6 +2574,7 @@ fn test_tick_coalescing(): i64 {
     sys_close(sfd);
 
     var sn = file_read_all(solo_path, buf, cap);
+    xunlink(solo_path);
     assert(sn > 0, "a solo combatant's round reaches the socket inside advance_tick");
     assert_eq(_count_occurrences(buf, sn, "[ hp "), 1,
       "with nobody else in the room to mark them dirty");
@@ -2578,9 +2595,11 @@ fn test_tx_compaction(): i64 {
     # partial write would have left, then drive the real session_drain into
     # EAGAIN against a full pipe and check what it does with that offset.
     var fds[16];
-    if (syscall(293, &fds, 2048) != 0) { assert(0, "pipe2 for the backpressure probe"); return 0; }
+    if (sys_pipe(&fds) != 0) { assert(0, "a pipe for the backpressure probe"); return 0; }
     var rfd = load32(&fds);
     var wfd = load32(&fds + 4);
+    set_nonblock(rfd);
+    set_nonblock(wfd);
 
     var junk = alloc(4096);
     memset(junk, 65, 4096);
@@ -2632,6 +2651,646 @@ fn test_tx_compaction(): i64 {
 
     sys_close(wfd);
     sys_close(rfd);
+    return 0;
+}
+
+# === 1.8.2 (BJ) — how long a drain may wait for one client on AGNOS. ===
+#
+# The send itself is AGNOS-only and is measured on a real kernel by
+# scripts/agnos-qemu-smoke.sh ("stall" and "burst"). What CAN be pinned here is
+# the rule that keeps a stalled client from costing more than one wait.
+fn test_drain_wait(): i64 {
+    test_group("drain-wait");
+
+    assert_eq(drain_wait_us(0, 0), TX_WAIT_US, "a client that has kept up is waited for once");
+    assert(drain_wait_us(0, 1) < 0, "...and only once per drain");
+    assert(drain_wait_us(1, 0) < 0, "a client that still owes bytes is not waited for at all");
+    assert(drain_wait_us(1, 1) < 0, "...nor a second time");
+    # Negative and not zero: to the kernel's timed send 0 means NO ceiling, which
+    # is the 8-second wait this exists to avoid.
+    assert(TX_WAIT_US > 0, "the wait is never 0, which the kernel reads as no limit");
+    # Seven sessions is the AGNOS ceiling. All of them stalling in one pass has to
+    # stay well under a tick.
+    assert(TX_WAIT_US * 7 < g_tick_ms * 1000 / 10, "every session waiting at once is under a tenth of a tick");
+    return 0;
+}
+
+# --- A client that does not read, at the far end of a real socket. ---
+#
+# A connected pair of stream sockets, with the server's send buffer as small as the
+# kernel makes it. The server is then behind after a few kB instead of megabytes,
+# and the short writes are the kernel's own. (Not loopback TCP: with a window that
+# small its timers would make this take a minute.) Watched by a real epoll fd, and
+# served by the same calls in the same order as the loops in cmd_serve.
+var g_far = 0;             # the client's end
+var g_far_buf = 0;         # what it has read so far, and how much
+var g_far_len = 0;
+enum FarConst { FAR_CAP = 1048576; }
+
+# Connect one and return its session, at the command prompt. g_epfd is open.
+fn _far_connect(): i64 {
+    var pair[16];
+    if (sys_socketpair(1, 1, 0, &pair) != 0) { return 0; }        # AF_UNIX, SOCK_STREAM
+    g_far = load32(&pair);
+    var near = load32(&pair + 4);
+    set_nonblock(g_far);
+    set_nonblock(near);
+    var small[8];
+    store32(&small, 1);                              # rounded up to the minimum
+    syscall(SYS_SETSOCKOPT, near, SOL_SOCKET, 7, &small, 4);      # SO_SNDBUF
+    var s = session_new(near, 1000);
+    store64(s + SS_PHASE, PHASE_CMD);
+    memcpy(load64(s + SS_NAME_BUF), "Farside", 7);
+    store64(s + SS_NAME_LEN, 7);
+    epoll_add_in(g_epfd, near, s);
+    session_list_push(s);
+    g_session_count = g_session_count + 1;
+    if (g_far_buf == 0) { g_far_buf = alloc(FAR_CAP); }
+    g_far_len = 0;
+    return s;
+}
+
+# Read whatever has reached the client. Returns how many bytes that was.
+fn _far_read(): i64 {
+    var got = 0;
+    while (g_far_len < FAR_CAP) {
+        var n = sys_read(g_far, g_far_buf + g_far_len, FAR_CAP - g_far_len);
+        if (n <= 0) { return got; }
+        g_far_len = g_far_len + n;
+        got = got + n;
+    }
+    return got;
+}
+
+fn _far_count(needle): i64 { return _count_occurrences(g_far_buf, g_far_len, needle); }
+
+# Send `n` copies of `line` from the client.
+fn _far_say(line, n): i64 {
+    var i = 0;
+    while (i < n) { sys_write(g_far, line, strlen(line)); i = i + 1; }
+    return 0;
+}
+
+# One pass of the epoll loop that finds its events and does not sleep. Returns how
+# many events there were. The listener is not in its set.
+fn _loop_pass(): i64 {
+    var evs[128];
+    var n = sys_epoll_wait(g_epfd, &evs, 8, 0);
+    var budget = event_pass_begin();
+    var i = 0;
+    while (i < n) {
+        var keep[8];
+        var at = &evs + i * epoll_ev_size();
+        var s = load64(at + epoll_data_off());
+        if (s < TAG_SESSION) {
+            linger_service(s - TAG_LINGER);
+        } else {
+            budget = event_batch_step(g_epfd, s, load32(at), mud_now_ms(), budget, &keep);
+            if (load64(&keep) == 0) { drop_session(g_epfd, s); }
+        }
+        i = i + 1;
+    }
+    drain_pending_rx();
+    event_pass_end();
+    return n;
+}
+
+# Passes until the loop would sleep. Returns how many, or -1 if it never would.
+fn _loop_settle(): i64 {
+    var passes = 0;
+    while (passes < 5000) {
+        if (_loop_pass() == 0 && g_rx_backlog == 0) { return passes; }
+        passes = passes + 1;
+    }
+    return 0 - 1;
+}
+
+# The client reads until nothing more comes, the server's loop running all the while.
+fn _far_read_all(): i64 {
+    var got = 1;
+    while (got > 0) { _loop_settle(); got = _far_read(); }
+    return 0;
+}
+
+# === 1.8.2 (BJ) — a client that falls behind loses nothing and costs nothing. ===
+#
+# The server moves on from a client that has not taken its output yet, so that nobody
+# else waits. Everything here is about what happens to that client then: its commands
+# wait, because their answers would not fit behind what is still queued; the loop
+# sleeps; it can still go idle; and it is not closed on output it has not had.
+fn test_owing_client(): i64 {
+    test_group("owing-client");
+
+    var saved_head = g_session_head;
+    var saved_epfd = g_epfd;
+    var saved_count = g_session_count;
+    g_session_head = 0;
+    g_epfd = sys_epoll_create();
+    signal_ignore(SIGPIPE);                # as cmd_serve does
+    var fired[8];
+
+    # --- It asks for 200 answers, about 80 kB, and reads none of them.
+    var s = _far_connect();
+    assert(s != 0, "a client with small buffers connects");
+    _far_say("help\n", 200);
+    assert(_loop_settle() >= 0, "the loop comes to rest: a client that is behind is not a reason to spin");
+    assert_eq(load64(s + SS_OUT_ARMED), 1, "...with output it has not taken");
+    assert(load64(s + SS_RX_LEN) > 0, "...and commands that wait for it to");
+    assert_eq(g_rx_backlog, 0, "...which are not counted as work to come back for");
+
+    assert_eq(drain_pending_rx(), 0, "...and the drain passes it over");
+
+    # More input for a session that is not listened to must not wake the loop either.
+    _far_say("help\n", 10);
+    assert_eq(_loop_pass(), 0, "unread input is no event while the session owes output");
+
+    # The AGNOS loop has no events: it comes by on every pass, readable or not.
+    dispatch_session_max(g_epfd, s, EPOLLIN, 7000, RX_MAX_LINES, &fired);
+    assert_eq(load64(&fired), 0, "no command runs while output is owed");
+    assert_eq(load64(s + SS_LAST_MS), 7000, "the ten new commands did arrive, and that counts as activity");
+    dispatch_session_max(g_epfd, s, EPOLLIN, 8000, RX_MAX_LINES, &fired);
+    assert_eq(load64(s + SS_LAST_MS), 7000,
+      "...but commands that only lie there do not, or it could never go idle");
+
+    # --- It reads again.
+    store64(s + SS_LAST_MS, 0);
+    _far_read_all();
+    assert_eq(_far_count("-- commands --"), 210,
+      "THE ASSERTION THIS EXISTS FOR: every one of its 210 commands was answered");
+    assert_eq(_far_count("session : quit save passwd help\r\n"), 210, "...and every answer is whole");
+    assert_eq(load64(s + SS_OUT_ARMED), 0, "...and it is listened to again");
+    assert(load64(s + SS_LAST_MS) > 0, "a command that ran counts as activity, whenever it was sent");
+
+    # --- `quit` behind more than fits on the way: the farewell goes out first, and
+    # nothing typed after it runs.
+    g_far_len = 0;
+    while (sys_write(load64(s + SS_FD), "x", 1) == 1) { }        # fill the way to it
+    _far_say("help\nhelp\nhelp\nhelp\nhelp\nhelp\nquit\nhelp\n", 1);
+    assert(_loop_settle() >= 0, "the loop comes to rest behind a leaving client too");
+    assert_eq(load64(s + SS_QUIT), 1, "it has said goodbye");
+    assert_eq(_sess_list_len(), 1, "...and is still connected, because it is still owed output");
+    _far_read_all();
+    assert_eq(_sess_list_len(), 0, "once it has read that, it is gone");
+    assert_eq(_far_count("Farewell."), 1, "...with the farewell");
+    assert_eq(_far_count("-- commands --"), 6, "...and six answers, not the one asked for after `quit`");
+    sock_close(g_far);
+
+    # --- Eight commands run from one read and the rest are kept. Running those is
+    # activity too, though the AGNOS loop finds nothing new to read when it does.
+    s = _far_connect();
+    _far_say("say\n", 12);
+    dispatch_session_max(g_epfd, s, EPOLLIN, 2000, RX_MAX_LINES, &fired);
+    dispatch_session_max(g_epfd, s, EPOLLIN, 9000, RX_MAX_LINES, &fired);
+    assert_eq(load64(&fired), 4, "the last four of twelve commands run on the second pass");
+    assert_eq(load64(s + SS_LAST_MS), 9000, "...and count as activity then");
+
+    # A `quit` that far back runs in drain_pending_rx, on a pass with no events. None
+    # will come for it either, so the loop has to come round again by itself.
+    _far_say("say\nsay\nsay\nsay\nsay\nsay\nsay\nsay\n", 2);
+    _far_say("quit\n", 1);
+    _loop_settle();
+    assert_eq(_sess_list_len(), 0, "a client that quits is gone before the loop sleeps");
+    sock_close(g_far);
+
+    # --- It never reads again. The idle sweep says goodbye once and does not wait for
+    # ever.
+    s = _far_connect();
+    _far_say("help\n", 200);
+    _loop_settle();
+    store64(s + SS_LAST_MS, 0);
+    var before = mud_now_ms();
+    sweep_idle(g_epfd, g_idle_timeout_ms + 1000000);
+    assert_eq(_sess_list_len(), 1, "an idle client that owes output is given time to take it");
+    var by = load64(s + SS_CLOSE_BY);
+    assert(by > 0 && by <= mud_now_ms() + CLOSE_LINGER_MS, "...a limited time");
+    assert(by >= before + CLOSE_LINGER_MS, "...and no less than CLOSE_LINGER_MS");
+    sleep_ms(2);
+    var queued = load64(s + SS_TX_LEN);
+    sweep_idle(g_epfd, g_idle_timeout_ms + 1000000);
+    assert_eq(load64(s + SS_TX_LEN), queued, "the next sweep does not say goodbye again");
+    drain_pending_rx();
+    assert_eq(_sess_list_len(), 1, "it is still there while the time runs");
+    assert_eq(g_rx_backlog, 0, "...and the loop may sleep through it");
+    assert_eq(load64(s + SS_CLOSE_BY), by, "...and coming back to it does not start the time again");
+    store64(s + SS_CLOSE_BY, 1);
+    drain_pending_rx();
+    assert_eq(_sess_list_len(), 0, "when it is up the session is closed, read or not");
+    sock_close(g_far);
+
+    # --- A client that has sent everything and closed its half (`printf … | nc`).
+    s = _far_connect();
+    _far_say("help\n", 30);
+    sock_shutdown(g_far, 1);
+    assert(_loop_settle() >= 0, "an end of input is not a reason to spin");
+    _far_read_all();
+    assert_eq(_far_count("-- commands --"), 30, "a client that only stopped sending gets all its answers");
+    assert_eq(_sess_list_len(), 0, "...and then it is closed");
+    sock_close(g_far);
+
+    # --- A client that is gone altogether is dropped, whatever it still owes.
+    s = _far_connect();
+    _far_say("help\n", 200);
+    _loop_settle();
+    assert_eq(_sess_list_len(), 1, "a client that is behind");
+    sock_close(g_far);
+    _loop_settle();
+    assert_eq(_sess_list_len(), 0, "...and hangs up is dropped at once");
+
+    # --- The server goes away: everyone is written out, within a limit.
+    s = _far_connect();
+    assert_eq(sessions_flush_all(1000), 0, "nobody is owed anything");
+    drop_session(g_epfd, s);
+    sock_close(g_far);
+    s = _far_connect();
+    _far_say("help\n", 200);
+    _loop_settle();
+    var t0 = mud_now_ms();
+    assert_eq(sessions_flush_all(60), 1, "one client that does not read is left owing");
+    assert(mud_now_ms() - t0 >= 60, "...after it was given the time");
+    var tries = 0;
+    while (tries < 100 && sessions_flush_all(0) > 0) { _far_read(); tries = tries + 1; }
+    assert(tries > 0 && tries < 100, "one that does read is written out");
+    assert_eq(load64(s + SS_TX_LEN), 0, "...to the last byte");
+    drop_session(g_epfd, s);
+    sock_close(g_far);
+    _loop_settle();
+    assert_eq(_lingering(), 0, "every socket is closed once its client has hung up");
+    var last_flush = _src_offset_of("src/server.cyr", "sessions_flush_all(CLOSE_LINGER_MS);");
+    assert(last_flush > _src_offset_of("src/server.cyr", "    audit_flush_all();\n"),
+      "cmd_serve does that last, after the saves and the audit log");
+    assert(last_flush < _src_offset_of("src/server.cyr", "    sock_close(lfd);\n    return 0;"),
+      "...and before it closes the listener");
+
+    assert_eq(g_session_count, saved_count, "and no session is left behind");
+    sys_close(g_epfd);
+    g_session_head = saved_head;
+    g_epfd = saved_epfd;
+    return 0;
+}
+
+# --- The same client over loopback TCP. ---
+#
+# A reset throws away what the kernel has not delivered, and an AF_UNIX pair has no
+# such thing. The client's receive buffer and the server's send buffer are made small,
+# so that it takes 100 kB to be behind and not megabytes.
+var g_tcp_lfd = 0;
+var g_tcp_port = 0;
+
+# Connect one through the real accept path and return its session, at the command
+# prompt, with the login banner read.
+fn _tcp_far_connect(): i64 {
+    var ct, cv = tcp_socket();
+    g_far = result_unwrap(ct, cv);
+    var small[8];
+    store32(&small, 4096);
+    syscall(SYS_SETSOCKOPT, g_far, SOL_SOCKET, 8, &small, 4);     # SO_RCVBUF
+    var rt, rv = sock_connect(g_far, INADDR_LOOPBACK(), g_tcp_port);
+    if (is_ok(rt) == 0) { return 0; }
+    set_nonblock(g_far);
+    var before = g_session_count;
+    handle_accept(g_epfd, g_tcp_lfd, 1000);
+    if (g_session_count != before + 1) { return 0; }
+    var s = g_session_head;
+    store32(&small, 32768);
+    syscall(SYS_SETSOCKOPT, load64(s + SS_FD), SOL_SOCKET, 7, &small, 4);   # SO_SNDBUF
+    store64(s + SS_PHASE, PHASE_CMD);
+    store64(s + SS_NAME_LEN, 7);
+    memcpy(load64(s + SS_NAME_BUF), "Farside", 7);
+    if (g_far_buf == 0) { g_far_buf = alloc(FAR_CAP); }
+    _tcp_far_read(1);
+    g_far_len = 0;
+    return s;
+}
+
+# The client reads, with the server's loop running, until it finds the end or nothing
+# has come for a while. Returns how it ended: 0 for a proper end, the negative errno of
+# a reset, 1 when it is still open.
+fn _tcp_far_read(patience): i64 {
+    var quiet = 0;
+    while (quiet < patience) {
+        _loop_settle();
+        var n = sys_read(g_far, g_far_buf + g_far_len, FAR_CAP - g_far_len);
+        if (n == 0) { return 0; }
+        if (n < 0 && n != 0 - 11) { return n; }
+        if (n > 0) { g_far_len = g_far_len + n; quiet = 0; }
+        else { quiet = quiet + 1; sleep_ms(1); }
+    }
+    return 1;
+}
+
+# The client reads up to `most` bytes, and waits a moment when there is nothing.
+fn _tcp_far_sip(most): i64 {
+    var n = sys_read(g_far, g_far_buf + g_far_len, most);
+    if (n > 0) { g_far_len = g_far_len + n; } else { sleep_ms(1); }
+    return 0;
+}
+
+# The client reads while the server shuts down, for ten seconds at the most. Returns how
+# many had not got everything when the server was done.
+fn _tcp_far_shutdown(): i64 {
+    var until = mud_now_ms() + 10000;
+    var owing = 1;
+    while (owing > 0 && mud_now_ms() < until) {
+        _tcp_far_sip(FAR_CAP - g_far_len);
+        owing = sessions_flush_all(0);
+    }
+    return owing;
+}
+
+# Whether what the client has read ends in `tail`.
+fn _far_ends(tail): i64 {
+    var n = strlen(tail);
+    if (g_far_len < n) { return 0; }
+    if (_count_occurrences(g_far_buf + g_far_len - n, n, tail) == 1) { return 1; }
+    return 0;
+}
+
+# How many sockets are on their way out.
+fn _lingering(): i64 {
+    var n = 0;
+    var i = 0;
+    while (i < LINGER_MAX) {
+        if (load64(&g_linger_by + i * 8) != 0) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+# How many bytes are waiting to be read from `fd`.
+fn _unread(fd): i64 {
+    var n[8];
+    store64(&n, 0);
+    sys_ioctl(fd, 0x541B, &n);                       # FIONREAD
+    return load32(&n);
+}
+
+# How many descriptors this process has open.
+fn _open_fds(): i64 { return vec_len(dir_list(str_from("/proc/self/fd"))); }
+
+# === 1.8.2 — a close does not take back what was sent. ===
+#
+# Closing over input nobody has read is a reset, and so is input that comes in after
+# the close. A client that is behind has both, since its commands wait in the kernel.
+fn test_close_delivers(): i64 {
+    test_group("close-delivers");
+
+    var saved_head = g_session_head;
+    var saved_epfd = g_epfd;
+    var saved_count = g_session_count;
+    var saved_backoff = g_accept_backoff_until;
+    g_accept_backoff_until = 0;
+    g_session_head = 0;
+    var fds0 = _open_fds();
+    g_epfd = sys_epoll_create();
+    g_tcp_lfd = open_listener(0);                  # port 0: the kernel picks a free one
+    var sa[16];
+    var sl[8];
+    store32(&sl, 16);
+    assert_eq(syscall(SYS_GETSOCKNAME, g_tcp_lfd, &sa, &sl), 0, "a loopback listener opens");
+    g_tcp_port = ((load8(&sa + 2) & 0xFF) << 8) | (load8(&sa + 3) & 0xFF);
+
+    assert_eq(TAG_SESSION, TAG_LINGER + LINGER_MAX, "every place has a tag of its own");
+    var idle_line = "\r\nIdle timeout — disconnecting.\r\n";
+
+    # --- It is behind, with commands waiting, when the idle sweep closes it.
+    var s = _tcp_far_connect();
+    assert(s != 0, "a client connects over TCP");
+    _far_say("help\n", 2000);
+    _loop_settle();
+    assert_eq(load64(s + SS_OUT_ARMED), 1, "it asks for more than it can take, and is behind");
+    store64(s + SS_LAST_MS, 0);
+    sweep_idle(g_epfd, g_idle_timeout_ms + 1000000);
+    assert_eq(_tcp_far_read(3000), 0,
+      "THE ASSERTION THIS EXISTS FOR: it reads on to a proper end, not to a reset");
+    assert_eq(_far_ends(idle_line), 1, "...and the goodbye is the last thing before that");
+    var answers = _far_count("-- commands --");
+    assert(answers > 20, "...behind all the answers it was still owed");
+    assert_eq(_far_count("session : quit save passwd help\r\n"), answers, "...every one of them whole");
+    assert_eq(_sess_list_len(), 0, "the session is gone");
+    assert_eq(_lingering(), 1, "...and its socket waits for the client to hang up");
+    sock_close(g_far);
+    _loop_settle();
+    assert_eq(_lingering(), 0, "...which it does");
+
+    # --- `quit`, and it goes on sending: before the close, and after it.
+    s = _tcp_far_connect();
+    _far_say("help\n", 30);
+    _far_say("quit\n", 1);
+    _far_say("help\n", 2000);
+    var until = mud_now_ms() + 10000;
+    while (_sess_list_len() > 0 && mud_now_ms() < until) { _loop_settle(); _tcp_far_sip(512); }
+    assert_eq(_sess_list_len(), 0, "a client that quits is gone once its farewell is out");
+    assert(_far_count("Farewell.") == 0, "...which it has not read yet");
+    _far_say("help\n", 500);
+    assert(_loop_settle() >= 0, "more input from it is no reason to spin");
+    assert_eq(_loop_pass(), 0, "...and is thrown away, not left to wake the loop again");
+    assert_eq(_tcp_far_read(3000), 0, "it too reads on to a proper end");
+    assert_eq(_far_ends("Farewell.\r\n"), 1, "...with the farewell last");
+    assert_eq(_far_count("-- commands --"), 30, "...and thirty answers, none to what it asked after `quit`");
+
+    # --- It never hangs up. Its time runs out.
+    assert_eq(_lingering(), 1, "it has read the end and does not hang up");
+    var by = load64(&g_linger_by);
+    assert(by > mud_now_ms() && by <= mud_now_ms() + CLOSE_LINGER_MS, "it has a limited time for that");
+    linger_sweep(by - 1);
+    assert_eq(_lingering(), 1, "...all of it");
+    var held = load64(&g_linger_fd);
+    linger_sweep(by);
+    assert_eq(_lingering(), 0, "...and no more");
+    assert(set_nonblock(held) < 0, "the socket is closed then");
+    sock_close(g_far);
+    # The tick is what looks.
+    s = _tcp_far_connect();
+    var before = mud_now_ms();
+    drop_session(g_epfd, s);
+    assert(load64(&g_linger_by) >= before + CLOSE_LINGER_MS, "a socket on its way out is given all of CLOSE_LINGER_MS");
+    store64(&g_linger_by, 1);
+    if (g_tick_drift_ring == 0) { obs_init(); }
+    var saved_tick = g_tick_count;
+    tick_step(g_epfd, 0, 0, 1);
+    assert_eq(_lingering(), 1, "a tick leaves alone one whose time is still to come, by the tick's own clock");
+    tick_step(g_epfd, 1, 1, 1);
+    assert_eq(_lingering(), 0, "...and closes one whose time is up");
+    g_tick_count = saved_tick;
+    sock_close(g_far);
+
+    # --- A client that has hung up is not waited for.
+    s = _tcp_far_connect();
+    sock_close(g_far);
+    sleep_ms(5);
+    _loop_settle();
+    assert_eq(_sess_list_len(), 0, "a client that hangs up is dropped");
+    assert_eq(_lingering(), 0, "...and its socket is closed before the loop sleeps");
+
+    # --- There are LINGER_MAX places. The next one in takes that of the first.
+    var fars = alloc((LINGER_MAX + 1) * 8);
+    var first = 0;
+    var i = 0;
+    while (i <= LINGER_MAX) {
+        s = _tcp_far_connect();
+        if (i == 0) { first = load64(s + SS_FD); }
+        store64(fars + i * 8, g_far);
+        drop_session(g_epfd, s);
+        if (i < LINGER_MAX) { store64(&g_linger_by + i * 8, 1000000000000 + i); }
+        i = i + 1;
+    }
+    assert_eq(_lingering(), LINGER_MAX, "never more than LINGER_MAX sockets are on their way out");
+    assert(load64(&g_linger_by) < 1000000000000, "...the latest in the place of the one that was due first");
+    assert_eq(load64(&g_linger_by + 8), 1000000000001, "...and the others are where they were");
+    assert(set_nonblock(first) < 0, "...and that one is closed");
+    i = 0;
+    while (i <= LINGER_MAX) { sock_close(load64(fars + i * 8)); i = i + 1; }
+    _loop_settle();
+    assert_eq(_lingering(), 0, "each is closed when its client hangs up");
+
+    # --- The server itself goes away, and the process that ends closes every socket as
+    # it is. First the time runs out before the client has read a word.
+    s = _tcp_far_connect();
+    _far_say("help\n", 2000);
+    _loop_settle();
+    assert_eq(sessions_flush_all(0), 1, "a client that is behind has not got everything");
+    sys_close(load64(s + SS_FD));
+    assert_eq(_tcp_far_read(3000), 0, "what was sent still reaches it, to a proper end");
+    assert(_far_count("session : quit save passwd help\r\n") > 20, "...many answers of it");
+    store64(s + SS_FD, 0 - 1);
+    drop_session(g_epfd, s);
+    sock_close(g_far);
+
+    # Then it reads in time, and gets all of it.
+    s = _tcp_far_connect();
+    _far_say("help\n", 2000);
+    _loop_settle();
+    assert_eq(_tcp_far_shutdown(), 0, "one that reads on gets everything");
+    _far_say("help\n", 1);                         # typed too late: it is a reset, but nothing is lost
+    sys_close(load64(s + SS_FD));
+    assert_eq(_tcp_far_read(3000), 0, "it reads on to a proper end after the process is gone");
+    assert_eq(_far_count("session : quit save passwd help\r\n"), _far_count("-- commands --"),
+      "...with every answer whole");
+    assert(_far_count("-- commands --") > 20, "...all it was owed");
+    store64(s + SS_FD, 0 - 1);
+    drop_session(g_epfd, s);
+    sock_close(g_far);
+
+    # One whose session ended a moment before is looked after as well.
+    s = _tcp_far_connect();
+    _far_say("help\n", 2000);
+    _loop_settle();
+    drop_session(g_epfd, s);
+    assert_eq(_lingering(), 1, "a client that is behind, and whose session has ended");
+    _loop_settle();
+    sys_write(g_far, g_far_buf, 500);
+    assert_eq(_unread(load64(&g_linger_fd)), 500, "...and which goes on sending");
+    assert_eq(sessions_flush_all(0), 1, "...still counts at the shutdown");
+    assert_eq(_unread(load64(&g_linger_fd)), 0, "...where what it sends is thrown away too");
+    assert_eq(_tcp_far_shutdown(), 0, "...until it has read on");
+    sock_close(g_far);
+    _loop_settle();
+    assert_eq(_lingering(), 0, "and then it hangs up");
+
+    # --- A client that sends without end does not keep the loop to itself.
+    var pair[16];
+    assert_eq(sys_socketpair(1, 1, 0, &pair), 0, "a pair of sockets");
+    var near = load32(&pair);
+    var far = load32(&pair + 4);
+    set_nonblock(near);
+    set_nonblock(far);
+    memset(g_far_buf, 0x61, 4096);
+    # A free place is not looked at, whatever descriptor it last held.
+    store64(&g_linger_fd, near);
+    sys_write(far, g_far_buf, 1);
+    sys_write(near, g_far_buf, 1);
+    linger_service(0);
+    assert_eq(_unread(near), 1, "a free place is not read from");
+    assert(conn_unconfirmed(near) > 0, "a byte that has not been read yet is not confirmed");
+    assert_eq(sessions_flush_all(0), 0, "...and a free place is not asked about that");
+    sys_read(near, g_far_buf, 1);
+    sys_read(far, g_far_buf, 1);
+    assert_eq(conn_unconfirmed(near), 0, "...and is once it has been");
+    var sent = 0;
+    while (sys_write(far, g_far_buf, 4096) == 4096) { sent = sent + 4096; }
+    assert(sent > DISCARD_READS * DISCARD_CAP, "more input than is thrown away at one go");
+    assert_eq(conn_discard(near), 1, "one go does not reach the end of it");
+    assert(sys_read(near, g_far_buf, 1) == 1, "...and leaves the rest for the next");
+    sock_close(far);
+    var rounds = 0;
+    while (conn_discard(near) == 1 && rounds < 100) { rounds = rounds + 1; }
+    assert(rounds < 100, "the end of it is reported");
+    sock_close(near);
+
+    # What cannot be reached from here is the loop in cmd_serve.
+    var ls = _src_offset_of("src/server.cyr",
+      "if (data >= TAG_LINGER && data < TAG_SESSION) { linger_service(data - TAG_LINGER); }");
+    assert(ls > 0, "the epoll loop serves the sockets on their way out");
+    assert(ls < _src_offset_of("src/server.cyr", "if (data >= TAG_SESSION) {"),
+      "...and does not take one for a session");
+
+    assert_eq(g_session_count, saved_count, "no session is left behind");
+    sys_close(g_epfd);
+    sock_close(g_tcp_lfd);
+    assert_eq(_open_fds(), fds0, "...and no descriptor");
+    g_session_head = saved_head;
+    g_epfd = saved_epfd;
+    g_accept_backoff_until = saved_backoff;
+    return 0;
+}
+
+# === 1.8.2 (AA) — an accepted connection costs no memory that stays. ===
+#
+# `sock_accept` used to box its Result with a bump alloc(16), which has no free,
+# so every connection ever accepted cost 16 bytes for the life of the process.
+# Real connections through the real accept path: loopback, handle_accept,
+# drop_session. Only those two are measured — the client half of the pair is this
+# test's own and its cost is nobody's business here. The arena must not move once
+# the first few have warmed the free lists up.
+fn test_accept_costs_nothing(): i64 {
+    test_group("accept-costs-nothing");
+
+    var saved_epfd = g_epfd;
+    var saved_count = g_session_count;
+    var saved_backoff = g_accept_backoff_until;
+    g_accept_backoff_until = 0;
+    var lfd = open_listener(0);                    # port 0: the kernel picks a free one
+    assert(lfd >= 0, "a loopback listener opens");
+    if (lfd < 0) { return 0; }
+    var sa[16];
+    var sl[8];
+    store32(&sl, 16);
+    assert_eq(syscall(SYS_GETSOCKNAME, lfd, &sa, &sl), 0, "and says which port it got");
+    var port = ((load8(&sa + 2) & 0xFF) << 8) | (load8(&sa + 3) & 0xFF);
+    var ep = sys_epoll_create();
+    assert(ep >= 0, "an epoll fd for the accepted sessions");
+    g_epfd = ep;
+
+    var accepted = 0;
+    var grew = 0;
+    var i = 0;
+    while (i < 40) {
+        var ct, cv = tcp_socket();
+        var cfd = result_unwrap(ct, cv);
+        var rt, rv = sock_connect(cfd, INADDR_LOOPBACK(), port);
+        if (is_ok(rt) == 1) {
+            var before = g_session_count;
+            var a0 = alloc_used();
+            handle_accept(ep, lfd, 1000);
+            if (g_session_count == before + 1) {
+                accepted = accepted + 1;
+                drop_session(ep, g_session_head);
+            }
+            if (i >= 8) { grew = grew + alloc_used() - a0; }   # the first eight warm up
+        }
+        sock_close(cfd);
+        _loop_settle();                            # the server's end goes when the client does
+        i = i + 1;
+    }
+    assert_eq(_lingering(), 0, "every socket is closed");
+    assert_eq(accepted, 40, "every connection was accepted and dropped");
+    assert_eq(grew, 0, "THE ASSERTION AA EXISTS FOR: 32 accepted connections move the arena by nothing");
+    assert_eq(g_session_count, saved_count, "...and leave no session behind");
+
+    sys_close(ep);
+    sock_close(lfd);
+    g_epfd = saved_epfd;
+    g_accept_backoff_until = saved_backoff;
     return 0;
 }
 
@@ -3372,7 +4031,8 @@ fn test_object_maxexist(): i64 {
     # Demonstrated by gate re-run #5 with two ordinary players picking up the
     # notice board over TCP and quitting: `cyrius audit` exits 1. `data/players` is
     # not in git, so CI always starts empty and never sees it — the gate fails only
-    # on a developer's tree, which is where it is run before every release.
+    # on a developer's tree, which is where it is run before every release. (Since
+    # 1.8.2 the suite has a directory of its own, and only its own records count.)
     #
     # The second-order cost is the one that matters and is why this is not merely
     # cosmetic: without it, this test can only ever execute with the offline term
@@ -3900,7 +4560,7 @@ fn test_passwd_meter(): i64 {
     assert_eq(load64(s + SS_IDENT_CAND), 0, "and the candidate key is released");
 
     # --- G3: the attacker-paced audit events fire ONCE per session, at the cap,
-    # not once per attempt. Each audit_event costs 1640 bytes of bump arena that
+    # not once per attempt. Each audit_event cost 1640 bytes of bump arena that
     # alloc() can never reclaim (most of it upstream in libro) plus ~360 bytes
     # appended to a never-rotated data/audit.libro. Five per connection at the
     # unauthenticated creation path measured ~755 kB/s of permanently-lost arena.
@@ -4129,7 +4789,7 @@ fn test_carry_cap(): i64 {
 # ASSERT the write landed.
 #
 # Both halves are load-bearing, and CI proved it. Since 1.7.2 `_path_for` returns
-# `data/players/<c>/<name>.cyml`, and on a FRESH checkout that directory does not
+# `<players>/<c>/<name>.cyml`, and on a FRESH checkout that directory does not
 # exist — so a bare `file_write_all` fails, the record never lands, and whatever
 # reads it back reports something unrelated. A forged-record test failed CI with
 # "got -1, expected -2" — "no record" rather than "tampered" — which points
@@ -4619,8 +5279,8 @@ fn test_audit_rotation(): i64 {
     g_audit_seg_hi = 0 - 1;
 
     # --- The trigger predicate, over its domain. A TICK COUNT, not a clock: on
-    # AGNOS sys_uptime_ms is documented frozen, so a `now - last` rule would
-    # silently disable rotation on one of the two supported targets.
+    # AGNOS the clock could stand still, and a `now - last` rule would then have
+    # silently disabled rotation on one of the two supported targets.
     assert_eq(audit_rotate_check_due(0), 0, "tick 0 does not probe");
     assert_eq(audit_rotate_check_due(1), 0, "an arbitrary tick does not probe");
     assert_eq(audit_rotate_check_due(AUDIT_ROTATE_TICKS), 1, "the Nth tick probes");
@@ -4762,6 +5422,136 @@ fn test_audit_rotation(): i64 {
     g_audit_chain = chain_save;
     g_audit_store = store_save;
     audit_coalesce_reset();
+    return 0;
+}
+
+# Load `path` through libro and return how many records it holds, or -1 when the
+# records do not verify as one chain.
+fn _audit_records(path): i64 {
+    var ld = filestore_load_all(filestore_open(str_from(path)));
+    if (ld == 0) { return 0; }
+    var i = 0;
+    while (i < vec_len(ld)) {
+        if (entry_verify(vec_get(ld, i)) != 1) { return 0 - 1; }
+        i = i + 1;
+    }
+    if (verify_chain(ld, 1) != 0) { return 0 - 1; }
+    return vec_len(ld);
+}
+
+# === 1.8.2 — the audit log across a disk that refuses, a crash, and damage. ===
+#
+# libro 2.15.0 is the first to REPORT a failed append. Until then BN's latch and
+# the ordering of the counter could only be asserted from the source text; here the
+# write really fails, against /dev/full.
+fn test_audit_outage(): i64 {
+    test_group("audit-outage");
+
+    var saved_audit = DP_AUDIT;
+    var saved_hi = g_audit_seg_hi;
+    var saved_chain = g_audit_chain;
+    var saved_store = g_audit_store;
+    var saved_latch = g_audit_store_failed;
+    DP_AUDIT = "data/outage-test.libro";
+    xunlink(DP_AUDIT);
+    g_audit_seg_hi = 0;                    # no segments behind this private log
+    g_audit_chain = chain_new_streaming();
+    g_audit_store = filestore_open(str_from(DP_AUDIT));
+    g_audit_store_failed = 0;
+
+    audit_event(SEV_INFO, "outage.before", "Keeper", 6);
+    audit_event(SEV_INFO, "outage.before", "Keeper", 6);
+    assert_eq(_audit_records(DP_AUDIT), 2, "two events are on disk and verify");
+
+    # --- The disk fills. Every write to /dev/full fails with a real ENOSPC.
+    var good = g_audit_store;
+    g_audit_store = filestore_open(str_from("/dev/full"));
+    var e0 = g_audit_emitted;
+    audit_event(SEV_WARNING, "outage.during", "Loser", 5);
+    assert_eq(g_audit_store_failed, 1, "the first refused write trips the latch");
+    audit_event(SEV_WARNING, "outage.during", "Loser", 5);
+    audit_event(SEV_WARNING, "outage.during", "Loser", 5);
+    assert_eq(g_audit_emitted - e0, 0, "and not one of the three is counted as written");
+
+    # --- The disk comes back. The next event has to name the last record that IS
+    # on disk. Without taking the refused entries back off the chain it names one
+    # nobody has, and a log that was merely full reads as tampered with for good.
+    g_audit_store = good;
+    audit_event(SEV_INFO, "outage.after", "Keeper", 6);
+    assert_eq(g_audit_emitted - e0, 1, "the write after the outage is counted");
+    assert_eq(_audit_records(DP_AUDIT), 3,
+      "THE ASSERTION THIS EXISTS FOR: the log still verifies as one chain across the outage");
+
+    # --- A restart resumes from the last record.
+    g_audit_chain = chain_new_streaming();
+    _audit_resume_head();
+    audit_event(SEV_INFO, "outage.restart", "Keeper", 6);
+    assert_eq(_audit_records(DP_AUDIT), 4, "a restart continues the chain");
+
+    # --- A write that fell one byte short: the last record is all there, without its
+    # newline. The store ends that line before it adds the next record, so the fourth
+    # counts again and has to be the one the fifth names.
+    var short_fd = file_open(DP_AUDIT, O_RDWR, 0);
+    var whole = xlseek(short_fd, 0, 2);
+    assert_eq(sys_ftruncate(short_fd, whole - 1), 0, "the log loses its last byte");
+    file_close(short_fd);
+    g_audit_chain = chain_new_streaming();
+    _audit_resume_head();
+    audit_event(SEV_INFO, "outage.short", "Keeper", 6);
+    assert_eq(_audit_records(DP_AUDIT), 5,
+      "no two records name the same predecessor after a write that lost its newline");
+
+    # --- A crash mid-write leaves a last line with no newline. The next event used
+    # to be glued to it and lost with it.
+    var fd = file_open(DP_AUDIT, O_WRONLY | O_APPEND, 0);
+    var torn = "{\"id\":\"torn\",\"hash\":\"0123";
+    file_write(fd, torn, strlen(torn));
+    file_close(fd);
+    g_audit_chain = chain_new_streaming();
+    _audit_resume_head();
+    audit_event(SEV_INFO, "outage.torn", "Keeper", 6);
+    assert_eq(_audit_records(DP_AUDIT), 6,
+      "the first event after a crash is a record of its own, linked to the last whole one");
+
+    # --- A last record whose hash is not a hash. libro stores no entry that links
+    # to one, so resuming from it would refuse EVERY event of the run.
+    fd = file_open(DP_AUDIT, O_WRONLY | O_APPEND, 0);
+    var damaged = "{\"id\":\"x\",\"hash\":\"not-a-hash\"}\n";
+    file_write(fd, damaged, strlen(damaged));
+    file_close(fd);
+    g_audit_chain = chain_new_streaming();
+    _audit_resume_head();
+    assert_eq(chain_prev_hash(g_audit_chain), 0, "a damaged tail is not resumed from");
+    var e1 = g_audit_emitted;
+    audit_event(SEV_INFO, "outage.damaged", "Keeper", 6);
+    audit_event(SEV_INFO, "outage.damaged", "Keeper", 6);
+    assert_eq(g_audit_emitted - e1, 2, "...and both events of the new run reach the disk");
+
+    # --- The predicate, over its boundary.
+    var hx = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
+    assert_eq(_audit_is_hash(hx, 64), 1, "64 lower-case hex digits are a hash");
+    assert_eq(_audit_is_hash(hx, 63), 0, "63 are not");
+    assert_eq(_audit_is_hash(hx, 65), 0, "65 are not");
+    assert_eq(_audit_is_hash(hx, 0), 0, "nothing is not");
+    var hy = alloc(64);
+    var ends = "/:`gAF";                   # the neighbours of 0-9 and a-f, and upper case
+    var k = 0;
+    while (k < strlen(ends)) {
+        memcpy(hy, hx, 64);
+        store8(hy + 63, load8(ends + k));
+        assert_eq(_audit_is_hash(hy, 64), 0, "a character next to the hex ranges is refused");
+        memcpy(hy, hx, 64);
+        store8(hy, load8(ends + k));
+        assert_eq(_audit_is_hash(hy, 64), 0, "...at the front as well as at the end");
+        k = k + 1;
+    }
+
+    xunlink(DP_AUDIT);
+    DP_AUDIT = saved_audit;
+    g_audit_seg_hi = saved_hi;
+    g_audit_chain = saved_chain;
+    g_audit_store = saved_store;
+    g_audit_store_failed = saved_latch;
     return 0;
 }
 
@@ -5101,7 +5891,7 @@ fn test_player_sharding(): i64 {
     #
     # This is the case the rest of this group cannot see: every other assertion
     # here passes whether or not player_save creates the directory, because
-    # earlier runs left `data/players/a` … `d` lying around. Deleting the mkdir
+    # earlier groups left the directories `a` … `d` lying around. Deleting the mkdir
     # therefore SURVIVED mutation while being an outage on a first boot — every
     # save failing because its directory is missing. So the directory is removed
     # first, deliberately, and the save must still land.
@@ -5365,7 +6155,7 @@ fn test_carry_cap_container(): i64 {
 
 # === 1.7.1 — the audit rollup window. ===
 #
-# Every audit_event costs 1944 permanently-unreclaimable bytes (1640 bump, which
+# Every audit_event cost 1944 permanently-unreclaimable bytes (1640 bump, which
 # has no free, plus 304 of freelist blocks nothing ever releases). At 100
 # reconnects/s that was 667 MiB/hour with no ceiling, unauthenticated.
 #
@@ -5440,8 +6230,8 @@ fn test_audit_coalesce(): i64 {
       "...but the names captured are capped, so the table cannot grow");
 
     # --- THE COUNT ARM, and it reads no clock. This is where the bound lives: on
-    # AGNOS clock_now_ms is sys_uptime_ms and is documented FROZEN for a
-    # foreground `run` program, so a clock-only design would be NO design there.
+    # AGNOS clock_now_ms was FROZEN for a foreground `run` program until cyrius
+    # 6.6.1, so a clock-only design would have been NO design there.
     # Driven at a literal constant `now` to prove it.
     audit_coalesce_reset();
     var e3 = g_audit_emitted;
@@ -5567,11 +6357,11 @@ fn test_audit_coalesce(): i64 {
 
 # === 1.7.1 — an audit entry must verify as written. ===
 #
-# libro's read path (lib/libro.cyr:4155) substitutes str_from("{}") when a loaded
-# record's `details` is absent or zero-length. The entry hash covers the details,
-# so an entry WRITTEN with "" is READ BACK as "{}", recomputes to a different
-# hash, and fails entry_verify — and since each entry links to its predecessor,
-# it breaks chain verification from that point on.
+# libro's read path substituted "{}" when a loaded record's `details` was absent
+# or zero-length, until 2.15.0. The entry hash covers the details, so an entry
+# WRITTEN with "" was READ BACK as "{}", recomputed to a different hash, and failed
+# entry_verify — and since each entry links to its predecessor, it broke chain
+# verification from that point on.
 #
 # Every audit_event call site passes SS_NAME_LEN, which is 0 until a name is
 # accepted. Measured in the live data/audit.libro when this was found: 436 of
@@ -5694,7 +6484,7 @@ fn test_chpass_rate(): i64 {
 
     # And it is a RATE limit, not a one-shot: rewinding the stamp past the
     # interval lets it through again.
-    store64(s + SS_LAST_CHPASS_MS, 1);
+    store64(s + SS_LAST_CHPASS_MS, mud_now_ms() - CHPASS_MIN_INTERVAL_MS - 1);
     store64(s + SS_PHASE, PHASE_CMD);
     passwd_begin(s);
     assert_eq(load64(s + SS_PHASE), PHASE_CHPASS_NEW,
@@ -6064,6 +6854,34 @@ fn test_hygiene_tail(): i64 {
     assert_eq(load32(ev), EPOLLIN, "the event mask round-trips");
     assert_eq(load64(ev + epoll_data_off()), probe, "and so does the tag the loop reads back");
 
+    # 1.8.2 — the same layout against the KERNEL, which is the only party whose
+    # opinion counts: writer and reader agreeing with each other says nothing if
+    # both are wrong. Two ready pipes, so the second record sits one stride in and
+    # a wrong stride cannot read it back.
+    var ep = sys_epoll_create();
+    assert(ep >= 0, "an epoll fd for the layout check");
+    var pa[16];
+    var pb[16];
+    assert_eq(sys_pipe(&pa), 0, "first pipe");
+    assert_eq(sys_pipe(&pb), 0, "second pipe");
+    var tag_a = 0x1122334455667788;
+    var tag_b = 0x99AABBCCDDEEFF0;
+    epoll_add_in(ep, load32(&pa), tag_a);
+    epoll_add_in(ep, load32(&pb), tag_b);
+    sys_write(load32(&pa + 4), "a", 1);
+    sys_write(load32(&pb + 4), "b", 1);
+    var evs[64];
+    memset(&evs, 0, 64);
+    assert_eq(sys_epoll_wait(ep, &evs, 4, 1000), 2, "both pipes are ready");
+    var got0 = load64(&evs + epoll_data_off());
+    var got1 = load64(&evs + epoll_ev_size() + epoll_data_off());
+    assert_eq(got0 + got1, tag_a + tag_b, "the kernel's two records carry the two tags");
+    assert(got0 == tag_a || got0 == tag_b, "...whole, not a sum of two wrong reads");
+    assert_eq(load32(&evs + epoll_ev_size()), EPOLLIN, "...and the second mask is where the stride says");
+    sys_close(load32(&pa)); sys_close(load32(&pa + 4));
+    sys_close(load32(&pb)); sys_close(load32(&pb + 4));
+    sys_close(ep);
+
     # --- H2: one reusable struct, not one allocation per accept. `epoll_ctl`
     # copies the struct, so a single buffer serves every call; the old helper
     # took 16 bytes of never-reclaimed bump arena per accept and per EPOLLOUT
@@ -6332,7 +7150,10 @@ fn main() {
     # It is also a hard prerequisite for the audit-log rotation coming in 1.7.2:
     # with a size threshold, the first append during `cyrius test` would rotate the
     # operator's 13 MB log out from under them.
-    DP_AUDIT = "data/test-audit.libro";
+    #
+    # 1.8.2 — and the same for the characters it saves, which went into data/players
+    # among the operator's own, and stayed there (tests/scratch.cyr).
+    scratch_begin();
 
     test_group("smoke");
     assert(1, "true is true");
@@ -6371,6 +7192,10 @@ fn main() {
     test_tick_schedule();
     test_tick_coalescing();
     test_tx_compaction();
+    test_drain_wait();
+    test_owing_client();
+    test_close_delivers();
+    test_accept_costs_nothing();
     test_save_meter();
     test_hex_identity();
     test_roomless_safety();
@@ -6394,6 +7219,7 @@ fn main() {
     test_legacy_guards();
     test_save_backoff();
     test_audit_rotation();
+    test_audit_outage();
     test_ground_decay();
     test_room_listing_bounds();
     test_carry_cap_get_contents();
@@ -6412,6 +7238,7 @@ fn main() {
     test_login_parse();
     test_gate5();
 
+    scratch_end();
     return assert_summary();
 }
 
@@ -9116,22 +9943,23 @@ fn test_gate5(): i64 {
 
     # --- BK. The scheduling clock is descent's, and every call site uses it.
     #
-    # `clock_now_ms` is `sys_uptime_ms` (#40) on AGNOS, which the agnos syscall
-    # layer documents as FROZEN for a foreground `run` program — the launch path
-    # running.md documents. Every deadline in the tree is a difference of this
-    # clock, so a frozen one means the tick never fires.
+    # On AGNOS `clock_now_ms` was `sys_uptime_ms` (#40), FROZEN for a foreground
+    # `run` program — the launch path running.md documents. Every deadline in the
+    # tree is a difference of this clock, so a frozen one means the tick never
+    # fires. The stdlib reads the rdtsc clock (#95) there since cyrius 6.6.1, and
+    # the "BK tick" scenario of scripts/agnos-qemu-smoke.sh is what checks it runs.
     assert(_src_count("src/session.cyr", "fn mud_now_ms") >= 1,
-      "descent owns its scheduling clock rather than binding to lib/chrono.cyr");
-    assert(_src_count("src/session.cyr", "sys_uptime_us()") >= 1,
-      "...and reads the rdtsc clock, which needs no interrupts");
-    # The whole point is that there is ONE place to change. Two `clock_now_ms`
-    # calls remain in src/ and both are mud_now_ms's own fallbacks.
+      "every scheduling site goes through one wrapper");
+    assert(_src_count("lib/syscalls.cyr", "var us = sys_uptime_us();") >= 1,
+      "...over a stdlib clock that reads the rdtsc source on AGNOS, which needs no interrupts");
+    # The whole point is that there is ONE place to change: one `clock_now_ms`
+    # call in src/, inside the wrapper.
     assert_eq(_src_count("src/server.cyr", "clock_now_ms()"), 0,
       "THE ASSERTION BK EXISTS FOR: no scheduling site bypasses the wrapper (server)");
     assert_eq(_src_count("src/persist.cyr", "clock_now_ms()"), 0, "...(persist)");
     assert_eq(_src_count("src/classes.cyr", "clock_now_ms()"), 0, "...(classes)");
-    assert_eq(_src_count("src/session.cyr", "clock_now_ms()"), 2,
-      "...and session holds exactly the two fallbacks inside the wrapper itself");
+    assert_eq(_src_count("src/session.cyr", "clock_now_ms()"), 1,
+      "...and session holds exactly the one inside the wrapper itself");
     assert(mud_now_ms() > 0, "the wrapper returns a live monotonic reading");
     var t0 = mud_now_ms();
     assert(mud_now_ms() >= t0, "...that does not go backwards");
@@ -9197,4 +10025,6 @@ fn test_gate5(): i64 {
 }
 
 var exit_code = main();
-syscall(60, exit_code);
+# Clamped: an exit status is one byte, so 256 failures would read as success.
+if (exit_code > 1) { exit_code = 1; }
+syscall(SYS_EXIT, exit_code);

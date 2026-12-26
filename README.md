@@ -17,7 +17,7 @@ Full design: [`docs/architecture/overview.md`](docs/architecture/overview.md).
 
 ## Status
 
-**v1.7.22 — feature-complete, maintained.** The full game loop is implemented and
+**v1.8.2 — feature-complete, maintained.** The full game loop is implemented and
 playable: the Telnet wire (RFC 854 / 1143), the verb-noun parser, a hand-authored
 21-room Hub zone, the 2.5 s combat tick with THAC0 hit/damage math, four playable
 classes with abilities, crash-safe player persistence (reconnect restores your
@@ -36,14 +36,14 @@ are GPU calls on that target (1.7.8); every login against an existing name
 permanently consumed 2.2 kB before the passphrase was checked (1.7.8); and the
 account cap stopped enforcing after records were sharded (1.7.6). 1.7.9 then closed
 the RX-side class those releases' own sweeps turned up — a full queue could put a
-half-sent Telnet escape on the wire. 1.7.10 moved the toolchain to 6.5.4, and
-**1.7.22 moved it to 6.5.33** (libro `2.8.4 → 2.8.10`) — a dependency-only release
-that found CI and the developer machine had been resolving different versions of a
-vendored library since 1.2.0, and closed it.
+half-sent Telnet escape on the wire.
 
 **The line closes when a re-run comes back with nothing critical or high, not when
-a checklist reaches zero.** Three sweeps have run and every one found real defects
-the previous pass had no instrument for. See the
+a checklist reaches zero.** Every sweep so far found real defects the previous pass
+had no instrument for. The last one, #5, returned no high finding on Linux and three
+on AGNOS. The two AGNOS defects that still held the line open, saves that never
+published and one stalled client freezing everyone, are closed in **1.8.2**; the next
+sweep has not run. See the
 [roadmap](docs/development/roadmap.md#what-is-left) for every open finding with its
 impact and fix size, and [current state](docs/development/state.md) for the live
 snapshot.
@@ -53,7 +53,7 @@ snapshot.
 ```sh
 cyrius deps                                               # resolve deps into lib/
 cyrius build src/main.cyr build/cyrius-yeomans-descent    # compile
-cyrius test                                               # 1502 unit + integration assertions
+cyrius test                                               # 1657 unit + integration assertions
 ./build/cyrius-yeomans-descent serve 4000                 # start the server on port 4000
 ```
 
@@ -83,30 +83,23 @@ cyrius build --agnos src/main.cyr build/descent-agnos     # static agnos ELF64
 [ASSIST] > run /bin/descent serve 4000
 ```
 
-> ### ⚠ EXPERIMENTAL — a player cannot log in on AGNOS
+> **It needs AGNOS 1.57.17 or later, and it has only run under QEMU.** On an AGNOS
+> 1.58.2 kernel there, a player creates a character, plays, quits and comes back to
+> the same inventory, the combat tick runs, a client that stops reading does not hold
+> up the others, and one on a slow link gets every answer. Nobody has run it on real
+> hardware.
 >
-> This section claimed the AGNOS build was "byte-identical" to the Linux server
-> and differed only internally. **Both halves were wrong**, and a QEMU harness
-> built in 1.7.21 — the first thing ever to run this target on a real kernel —
-> showed how:
->
-> - **Authentication is broken.** The server **dies the instant a passphrase is
->   submitted** (ring-3 page fault at `ident_derive`; roadmap item **BU**).
->   **Nobody has ever logged in on AGNOS.** Everything before that works — the
->   loaders, the listener, the MOTD, the Telnet salvo, name entry.
+> - **Before 1.57.17 no save after character creation reaches the disk**: the
+>   kernel's `rename` could not replace a file, so every AGNOS player kept only
+>   their creation-time record.
+> - **Before 1.57.13 one client that stops reading freezes the whole server**: the
+>   kernel had no send with a time limit.
 > - **The population ceiling is 7, not 256** — the agnos syscall layer's
 >   connection table has 8 slots and the listener holds one.
-> - **One client that stops draining freezes the whole server** (item **BJ**).
->
-> BU and BJ both land in vendored `lib/` plus the kernel's TLS and socket support,
-> so **neither is fixable from this repo**; they are an upstream conversation
-> alongside item AA. The build compiles, CI builds it, and the event loop, loaders
-> and wire all work — but **do not deploy it.**
 
-The internal difference is real and unchanged: AGNOS `epoll` watches only
-signalfd/timerfd (never sockets) and is 3-arg, so the Linux epoll socket-multiplexer
-becomes a `sleep_ms`-paced poll loop (non-blocking `sock_accept`#57 + `sock_recv`#49).
-There is no signalfd, so **`@shutdown` is the only clean exit**
+The internal difference is the event loop: a `sleep_ms`-paced poll loop
+(non-blocking `sock_accept`#57 + `sock_recv`#49, sends with a ceiling through #109)
+where Linux uses epoll. It installs no signalfd, so **`@shutdown` is the only clean exit**
 ([ADR 0003](docs/adr/0003-single-thread-event-loop-concurrency.md),
 [ADR 0007](docs/adr/0007-frozen-1.0-surface.md)).
 

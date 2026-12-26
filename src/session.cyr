@@ -28,7 +28,9 @@ enum SS {
     SS_TX_BUF     = 40;   # ptr to tx queue (TX_CAP bytes)
     SS_TX_LEN     = 48;   # bytes queued (write end)
     SS_TX_OFF     = 56;   # bytes already drained to the socket
-    SS_OUT_ARMED  = 64;   # 1 iff the fd is currently registered with EPOLLOUT
+    SS_OUT_ARMED  = 64;   # 1 while the last flush left bytes behind: on Linux the
+    # fd is then registered for EPOLLOUT alone, and on both targets no further
+    # command of this session is taken (session_consume_rx_max)
     SS_TS         = 72;   # Telnet parser state ptr (M1-C)
     SS_FAILS      = 80;   # consecutive failed login attempts (H5, 1.6.2).
     # Was SS_PLAYER, declared at M1-B and never read
@@ -100,7 +102,11 @@ enum SS {
     # are written against, and stamping it on a failure would claim a record was
     # written when it was not.
     SS_LAST_SAVE_TRY_MS = 384;
-    SS_SIZE         = 392;
+    # 1.8.2 — monotonic ms by which a session that is going away is closed even if
+    # it has not taken its last output; 0 until that wait starts. Zero is safe as
+    # "not started": the deadline is a clock reading plus CLOSE_LINGER_MS, never 0.
+    SS_CLOSE_BY     = 392;
+    SS_SIZE         = 400;
 }
 
 # The published epoll fd, used by room broadcasts (M3-C) and combat
@@ -130,51 +136,22 @@ var g_shutdown_requested = 0;
 # save sweep, the idle reaper, the zone-reset timer, the login and passwd rate
 # limits, the audit rollup window. All of them.
 #
-# On AGNOS `mud_now_ms()` (lib/chrono.cyr) is `sys_uptime_ms()` — syscall #40,
-# which reads the kernel's 100 Hz `timer_ticks`. The vendored peer states the
-# problem in its own words at `lib/syscalls_x86_64_agnos.cyr:790`:
+# On AGNOS the obvious source stood still. `clock_now_ms` read `sys_uptime_ms`
+# (#40), which counts the 100 Hz timer, and a foreground `run` program — the
+# launch path docs/guides/running.md documents — executes with interrupts off, so
+# that timer never fires. With it frozen, `now >= next_tick` is never true: combat
+# never resolves, `save_sweep` never runs, nobody is idle-reaped, the zone never
+# resets — while the server cheerfully keeps accepting logins. `sys_uptime_us`
+# (#95, rdtsc-based) needs no interrupts.
 #
-#     "a FOREGROUND `run` program executes with IF cleared, so the 100 Hz timer
-#      never fires and `sys_uptime_ms` (#40, which reads timer_ticks) is FROZEN
-#      for that program's entire run — anything timing itself with #40 on that
-#      path measures zero. rdtsc needs no interrupts, so #95 is the only correct
-#      clock there."
+# 1.8.2 — the stdlib's own clock now reads #95 on AGNOS (cyrius 6.6.1; the fall
+# back to #40 on a machine whose TSC could not be calibrated is 6.6.7), so the
+# copy of that rule that stood here is gone. Theirs is also the better one: it
+# settles on one source for the life of the process, where this asked #95 again on
+# every read and could have stepped between two clocks with different epochs.
 #
-# And `docs/guides/running.md` documents the AGNOS launch as exactly that path:
-# `run /bin/descent serve 4000`. With #40 frozen, `now >= next_tick` is never
-# true: combat never resolves, `save_sweep` never runs, nobody is idle-reaped,
-# the zone never resets — while the server cheerfully keeps accepting logins.
-#
-# #95 (`sys_uptime_us`, rdtsc-based) needs no interrupts and is what that comment
-# names as correct. Its epoch is "since calibration" rather than since boot, which
-# costs nothing: this server only ever takes DIFFERENCES and compares against
-# values it stored itself from this same clock.
-#
-# NOT fixed in `lib/chrono.cyr`, which is where it arguably belongs: that file is
-# vendored and off-limits here (CLAUDE.md), and `clock_now_ms` has consumers
-# beyond this project whose launch path may differ. Descent owns its own
-# scheduling clock instead, and every call site in `src/` routes through here —
-# so there is ONE place to change if the upstream answer lands.
-#
-# UNOBSERVED PREMISE, stated rather than buried: gate re-run #5 could not boot a
-# real AGNOS kernel (the QEMU harness `running.md` names was deleted 2026-07-07),
-# so the freeze is documented by the vendored peer but not measured here. This
-# change is a strict improvement either way — on the frozen path it is the
-# difference between a working server and a dead one; on a path where #40 does
-# tick, #95 is simply a finer clock reading the same wall.
-fn mud_now_ms(): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    var us = sys_uptime_us();
-    # -1 is #95's documented failure return. Falling back rather than dividing it
-    # to 0 matters: a clock stuck at zero is the exact defect this exists to fix,
-    # and failing back to #40 is no worse than the behaviour being replaced.
-    if (us >= 0) { return us / 1000; }
-    return clock_now_ms();
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    return clock_now_ms();
-    #endif
-}
+# The wrapper stays, as the one place every scheduling site goes through.
+fn mud_now_ms(): i64 { return clock_now_ms(); }
 
 # Starting combatant profile (a scavenged sidearm). Replaced by class +
 # attribute scaling at M5, restored from save at M6.
@@ -388,7 +365,7 @@ fn session_new(fd, now_ms): i64 {
 
 # === session_free — close fd, return buffers to the freelist. ===
 fn session_free(s): i64 {
-    sock_close(load64(s + SS_FD));
+    conn_close(load64(s + SS_FD));   # forward ref → server.cyr
     telnet_state_free(load64(s + SS_TS));
     fl_free(load64(s + SS_RX_BUF));
     fl_free(load64(s + SS_TX_BUF));
@@ -505,14 +482,15 @@ fn charge_totals(): i64 {
 # value of N is right: 16 dear lines is 211 ms, and the N that fits one dear
 # line is 1, which would starve `look`. A count budget cannot see cost.
 #
-# WHY NOT A CLOCK. Three disqualifiers, all in-tree. On agnos `clock_now_ms` is
-# `sys_uptime_ms`, documented FROZEN for a foreground `run` program executing
-# with interrupts cleared — a frozen deadline is silently NO budget, which is
-# the 16.5 s-per-pass defect G1 fixed, failing silently where a frozen tick
-# fails loudly. agnos resolution is 10 ms, so any budget under that is
-# unenforceable there. And `clock_now_ns()` measured 1321 ns (no vDSO — Cyrius
-# links freestanding, so it is the raw syscall), a ~90% overhead on a 1.5 us
-# `look`. A charge check is one integer compare.
+# WHY NOT A CLOCK. When this was decided (1.7.0) there were three disqualifiers,
+# all in-tree. On agnos `clock_now_ms` was `sys_uptime_ms`, FROZEN for a
+# foreground `run` program executing with interrupts cleared — a frozen deadline
+# is silently NO budget, which is the 16.5 s-per-pass defect G1 fixed, failing
+# silently where a frozen tick fails loudly — and 10 ms coarse where it did run.
+# Neither holds since cyrius 6.6.1 (see mud_now_ms). The third does:
+# `clock_now_ns()` measured 1321 ns (no vDSO — Cyrius links freestanding, so it is
+# the raw syscall), a ~90% overhead on a 1.5 us `look`. A charge check is one
+# integer compare.
 #
 # WHAT THIS IS. Units of ~CHARGE_UNIT_US microseconds, charged from the COUNTERS
 # above — actual `ed25519_*` calls and actual escaped bytes, never a predicted
@@ -762,6 +740,56 @@ fn session_telnet_announce(s): i64 {
     return 0;
 }
 
+# === 1.8.2 (BJ) — a send must never park the loop behind one client. ===
+#
+# The loop is single-threaded, so a send that waits for an unread client stops
+# every other player. On Linux the socket is O_NONBLOCK and a full kernel buffer
+# answers EAGAIN. AGNOS has no non-blocking mode: `sys_write` on a socket blocks
+# until the peer has acknowledged every byte, for up to 30 s, and then answers.
+# On a real kernel one client that stopped reading left the others with nothing
+# for the 45 s the probe waited.
+#
+# So the AGNOS arm sends with a ceiling of its own. `wait_us` < 0 means no wait:
+# what can go out now goes, and 0 comes back when nothing can, which
+# session_drain already reads as "would block". `wait_us` is ignored on Linux.
+#
+# It needs AGNOS 1.57.13 or later. An older kernel has no send with a ceiling,
+# and the call falls back to the one that blocks.
+fn session_send(fd, buf, len, wait_us): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    var conn = _agnos_fd_conn(fd);
+    if (conn >= 0) { return _agnos_sock_send_left(conn, buf, len, wait_us); }
+    #endif
+    return sys_write(fd, buf, len);
+}
+
+enum TxWait { TX_WAIT_US = 20000; }   # the poll loop's own pacing sleep
+
+# How long a drain may wait for a client on AGNOS, in microseconds; negative for
+# not at all.
+#
+# AGNOS keeps ONE segment in flight per connection, so a reply longer than about
+# 1,460 bytes cannot leave in one call: the rest has to wait for the client's
+# acknowledgement. On a local network that comes well inside TX_WAIT_US, so one
+# short wait sends a long reply in one go, where never waiting would send it at one
+# segment per pass of the loop, and it empties the queue in the middle of a tick
+# that has more prose for it.
+#
+# NOTHING MAY DEPEND ON THE WAIT BEING LONG ENOUGH. With nothing but the wait, a
+# client whose round trip is 70 ms loses 28 of 40 room descriptions, and its farewell.
+# What is still queued when the wait is over is kept safe elsewhere:
+# session_consume_rx_max takes no further command from this client, and
+# session_close_due does not close on it.
+#
+# One wait per drain, and none at all for a client that still owes bytes from an
+# earlier one (SS_OUT_ARMED). A client that stops reading therefore costs the
+# loop one wait, not one on every pass.
+fn drain_wait_us(owing, waited): i64 {
+    if (owing != 0) { return 0 - 1; }
+    if (waited != 0) { return 0 - 1; }
+    return TX_WAIT_US;
+}
+
 # === session_drain — try to write any queued tx bytes to the socket. ===
 #
 # Returns:
@@ -776,9 +804,22 @@ fn session_drain(s): i64 {
     var fd = load64(s + SS_FD);
     var done = 0;
     var rc = 1;
+    #ifdef CYRIUS_TARGET_AGNOS
+    var waited = 0;
+    #endif
     while (done == 0) {
         if (tx_off >= tx_len) { done = 1; rc = 2; continue; }
-        var n = sys_write(fd, load64(s + SS_TX_BUF) + tx_off, tx_len - tx_off);
+        var at = load64(s + SS_TX_BUF) + tx_off;
+        var n = session_send(fd, at, tx_len - tx_off, 0 - 1);
+        #ifdef CYRIUS_TARGET_AGNOS
+        if (n == 0) {
+            var wait_us = drain_wait_us(load64(s + SS_OUT_ARMED), waited);
+            if (wait_us > 0) {
+                waited = 1;
+                n = session_send(fd, at, tx_len - tx_off, wait_us);
+            }
+        }
+        #endif
         if (n < 0) {
             # EAGAIN / EWOULDBLOCK (-11) means the kernel buffer is full —
             # we keep the unsent bytes and let the caller arm EPOLLOUT.
@@ -807,12 +848,10 @@ fn session_drain(s): i64 {
         # that no caller reads. Pre-existing, and coalescing would have made it
         # the common case rather than the rare one.
         if (tx_off > 0) {
-            # Downward move, and lib/string.cyr's memcpy copies strictly
-            # ascending (index 0 upward), so an overlapping dst < src is safe —
-            # every byte is read before the write that would clobber it. There
-            # is no memmove in the stdlib; this is why one is not needed.
+            # The two ranges overlap whenever more is left than was sent, and
+            # memcpy's contract excludes that.
             var buf = load64(s + SS_TX_BUF);
-            memcpy(buf, buf + tx_off, tx_len - tx_off);
+            memmove(buf, buf + tx_off, tx_len - tx_off);
             store64(s + SS_TX_LEN, tx_len - tx_off);
             store64(s + SS_TX_OFF, 0);
         } else {
@@ -1871,6 +1910,11 @@ fn session_tx_room(s): i64 { return TX_CAP - load64(s + SS_TX_LEN); }
 # a 100% CPU spin doing no work, which the idle sweep could not collect because
 # `session_on_readable_max` refreshes the activity stamp off retained bytes. That
 # is worse than the defect it was fixing. Bounding the OUTPUT has neither problem.
+#
+# 1.8.2 holds a session's commands back after all, and each half of that failure is
+# answered where it arose: see the gate in session_consume_rx_max. It does not make
+# this function redundant. The gate looks at what an earlier flush left behind, and
+# eight replies can still meet in one queue between two flushes.
 fn session_appendtx_atomic(s, buf, len): i64 {
     if (len <= 0) { return 1; }
     if (session_tx_room(s) < len) { return 0; }
@@ -1911,6 +1955,29 @@ fn session_append_bounded(s, buf, len): i64 {
 # window is spent. Stores the number of lines dispatched through `out_fired`.
 # Returns 1 when bytes were left unread (kept at the front of the buffer for
 # drain_pending_rx's next pass), 0 when the buffer drained.
+#
+# === 1.8.2 (BJ) — two states in which a session is not listened to. ===
+#
+# WHILE IT OWES OUTPUT (SS_OUT_ARMED) its commands wait. The queue holds 4,096
+# bytes and what does not fit is dropped, so running the next command on top of a
+# reply that has not left yet loses text the client is there to read. It showed on
+# AGNOS, where one segment per round trip leaves a queue behind on any link slower
+# than TX_WAIT_US; on Linux it takes a client that is megabytes behind, and there a
+# client that asked for 40,000 rooms and read late got 4,944.
+#
+# Holding input back for the sake of output is what 1.7.9 tried and took out again
+# (see session_appendtx_atomic), for two reasons that do not apply here:
+#   - It span. A held session was counted as backlog, so the loop never slept.
+#     drain_pending_rx does not count one; the client's own acknowledgement is what
+#     wakes the loop (EPOLLOUT on Linux, the next pass on AGNOS), and
+#     session_set_out takes EPOLLIN off so that input nobody wants yet cannot.
+#   - It could not be reaped. The activity stamp now moves for bytes that arrived
+#     and for commands that ran, not for bytes that lie there, so a client that
+#     never reads again is idle like any other.
+#
+# ONCE IT IS GOING AWAY (SS_QUIT) whatever else it sent is thrown away. It may stay
+# on the list for up to CLOSE_LINGER_MS while its farewell goes out, and nothing
+# typed after `quit` may run in that time.
 fn session_consume_rx_max(s, maxlines, out_fired): i64 {
     var rx = load64(s + SS_RX_BUF);
     var len = load64(s + SS_RX_LEN);
@@ -1918,6 +1985,8 @@ fn session_consume_rx_max(s, maxlines, out_fired): i64 {
     var i = 0;
     var fired = 0;
     while (i < len) {
+        if (load64(s + SS_QUIT) == 1) { i = len; break; }
+        if (load64(s + SS_OUT_ARMED) == 1) { break; }
         if (fired >= maxlines) { i = i; break; }
         # 1.7.0 — the charge window. Checked at the TOP of the loop, at the same
         # cut point the line cap already uses: byte `i` has not been fed yet, so
@@ -2013,8 +2082,9 @@ fn session_consume_rx(s): i64 {
 # Kept in proportion deliberately. Gate re-run #4 measured the counterfactual:
 # 256 raw sockets sending NOT ONE BYTE refuse a legitimate client on 13 of 14
 # probes and open 375x faster than the class-menu route, so this is an
-# availability improvement, not a resource exhaustion this path enables. The
-# arrival-rate lever that would actually close that is item AA's, not this one's.
+# availability improvement, not a resource exhaustion this path enables. What
+# would actually close that is a limit on the arrival rate (roadmap, 1.8.x), not
+# this one.
 enum PreAuthConst {
     PREAUTH_TIMEOUT_MS   = 30000;
     CLASSMENU_TIMEOUT_MS = 90000;
@@ -2054,6 +2124,7 @@ fn session_is_idle(s, now_ms, timeout_ms): i64 {
 fn session_on_readable_max(s, now_ms, maxlines, out_fired): i64 {
     var rx = load64(s + SS_RX_BUF);
     var len = load64(s + SS_RX_LEN);
+    var had = len;
     var fd = load64(s + SS_FD);
     var done = 0;
     var alive = 1;
@@ -2092,8 +2163,11 @@ fn session_on_readable_max(s, now_ms, maxlines, out_fired): i64 {
     }
     #endif
     store64(s + SS_RX_LEN, len);
-    if (len > 0) { store64(s + SS_LAST_MS, now_ms); }
     session_consume_rx_max(s, maxlines, out_fired);
+    # 1.8.2 — for bytes that ARRIVED, or a command that ran. It used to be for any
+    # bytes in the buffer, and the AGNOS loop comes by here on every pass: a client
+    # whose commands are held back would never have gone idle.
+    if (len > had || load64(out_fired) > 0) { store64(s + SS_LAST_MS, now_ms); }
     return alive;
 }
 

@@ -32,13 +32,17 @@ jobs:
           # layout `cyrius deps` expects); no hand-rolled tarball copy. See ci.yml.
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Download, then run: in `curl … | sh` a failed or cut-off download still
+          # runs whatever arrived, and the step reports the shell's status, not
+          # curl's.
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Build
         run: |
-          cyrius deps
+          cyrius deps --locked
           mkdir -p build
           cyrius build src/main.cyr build/${{ github.event.repository.name }}
 

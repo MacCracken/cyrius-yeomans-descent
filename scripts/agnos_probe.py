@@ -1,21 +1,23 @@
 """Host-side driver for agnos-qemu-smoke.sh.
 
 Drives Yeoman's Descent over TCP while it runs on a real AGNOS kernel under
-QEMU, and answers the two questions gate re-run #5 could not:
+QEMU, and answers what the Linux test suite cannot. The two it was built for:
 
   BK — does the clock advance?  descent schedules everything off mud_now_ms().
-       On AGNOS that used to be sys_uptime_ms (#40), which the agnos syscall
-       layer documents as FROZEN for a foreground `run` program (interrupts are
-       disabled, so the 100 Hz timer never fires). If it is frozen, the combat
-       tick never fires: no combat, no autosave, no idle reap, no zone reset —
-       while the server keeps accepting logins. 1.7.21 moved descent to #95
-       (rdtsc-based). This is the first test of that on real hardware emulation.
+       Before 1.7.21 that read sys_uptime_ms (#40) on AGNOS, which stands still
+       for a foreground `run` program (interrupts are disabled, so the 100 Hz
+       timer never fires). With a frozen clock the combat tick never fires: no
+       combat, no autosave, no idle reap, no zone reset — while the server keeps
+       accepting logins. The clock is the stdlib's now, and it reads #95
+       (rdtsc-based) there; this is what checks that it runs.
 
-  BJ — does one stalled client freeze the server?  session_drain tests only
-       Linux EAGAIN (-11); on AGNOS sys_write routes to sock_send #48, which
-       BLOCKS and has no EAGAIN. A client that stops reading should, on the
-       theory, park the single-threaded loop and freeze every other player.
-       DEFERRED as a fix (needs an upstream decision) but measurable here.
+  BJ — does one stalled client freeze the server?  AGNOS has no non-blocking
+       socket mode: a plain write waits until the peer has acknowledged every
+       byte. Through 1.8.1 a client that stopped reading parked the
+       single-threaded loop and every other player with it. 1.8.2 sends with a
+       ceiling of its own (session_send in src/session.cyr). The "stall" scenario
+       is the freeze; "burst" is the opposite mistake, a server that moves on and
+       leaves a client that IS reading without part of its replies.
 
 Exit 0 if every selected scenario passes.
 """
@@ -23,6 +25,7 @@ import os
 import re
 import socket
 import sys
+import threading
 import time
 
 PORT = int(sys.argv[1])
@@ -206,19 +209,56 @@ if SCENARIO in ("all", "tick") and a is not None:
         record("BK tick advances", False, f"exception: {e}")
 
 # --- Scenario BJ: does a stalled client freeze everyone? -------------------
-# Open a client, get the server queueing prose at it, then STOP READING while a
-# second player asks for something. On Linux the drain would hit EAGAIN and move
-# on. On AGNOS sock_send #48 blocks, so the whole loop should stall.
+# Open a client, give it a long list of commands, and read none of the answers,
+# while a second player in the same room keeps asking for something. A send that
+# waits for the unread client parks the single-threaded loop, and the second
+# player's replies stop.
 #
-# The latency is TIME TO FIRST BYTE. The old version timed `wr("look", 6.0)`,
-# which always waits out its 6 s read timeout, so its `< 3.0` could never pass.
+# QEMU's SLIRP and the host's sockets buffer what the client does not read, so for
+# the first megabytes the guest is never held up at all and ANY server passes. How
+# far that goes depends on the host and on the link, so the scenario does not guess:
+# every hundredth command is a `say`, which the bystander hears. While those marks
+# keep coming the stalled client is still being served. When they have stopped and
+# there are more to come, its output is backed up into the guest, and only what the
+# bystander is told FROM THEN ON says anything about BJ.
 #
-# ⚠ A pass is weaker than a fail. QEMU's SLIRP buffers on the host side, so
-# the guest's send window only fills once SLIRP's buffer is full too. The
-# stalled client shrinks its receive window and asks for ~2,000 room renders
-# (over 1 MB) to push past that, but nothing here can prove the guest's window
-# actually filled.
-STALL_LOOKS = 2000
+# So a run in which that point is never reached fails, as inconclusive. On a slow
+# link even 1.8.1, which does freeze, answers the bystander for the first two minutes.
+STALL_MARKS = 120
+STALL_LOOKS_PER_MARK = 100
+STALL_WATCH_S = float(os.environ.get("STALL_WATCH_S", "120"))   # to get that far
+STALL_HOLD_S = 15.0     # no mark for this long, with replies timed all the while
+STALL_LIMIT_S = 3.0
+
+
+def highest_mark(txt):
+    seen = [int(m) for m in re.findall(r"mark (\d+)", txt)]
+    return max(seen) if seen else 0
+
+
+def reply_latency(c, give_up_s):
+    """Seconds until `look` is answered with a room, or None if it was not.
+
+    Not just any bytes: the bystander also hears the other client's marks, and one
+    of those arriving first would hide a reply that never came.
+    """
+    c.rd(0.05)   # what is already here belongs to an earlier command
+    n = len(c.buf)
+    t0 = time.time()
+    c.s.sendall(b"look\n")
+    while time.time() - t0 < give_up_s:
+        c.s.settimeout(max(0.01, give_up_s - (time.time() - t0)))
+        try:
+            d = c.s.recv(65536)
+        except socket.timeout:
+            return None
+        if not d:
+            return None
+        c.buf += d.decode("utf-8", "replace")
+        if "exits:" in c.buf[n:].lower():
+            return time.time() - t0
+    return None
+
 
 if SCENARIO in ("all", "stall"):
     try:
@@ -228,49 +268,172 @@ if SCENARIO in ("all", "stall"):
 
         stalled = S(rcvbuf=4096)
         stalled.login("agnosstall")
-        # Ask for a lot of output and then stop reading it.
-        stalled.s.sendall(b"look\n" * STALL_LOOKS)
-        time.sleep(3.0)
+        stalled.rd(1.0)
+        before = len(stalled.buf)
 
-        bystander.s.settimeout(30.0)
-        t0 = time.time()
-        bystander.s.sendall(b"look\n")
-        try:
-            first = bystander.s.recv(65536)
-        except socket.timeout:
-            first = b""
-        latency = time.time() - t0
-        ok = latency < 3.0 and len(first) > 0
-        record(
-            "BJ bystander unaffected",
-            ok,
-            (f"bystander's first byte after {latency:.3f}s"
-             + (" (SLIRP buffering: a pass does not prove the window filled)" if ok
-                else " — the loop stalled behind the unread client"))
-            if first else "bystander got NOTHING in 30s — the loop is stalled",
-        )
+        # The send runs on its own thread: it blocks once the server is behind, and
+        # that must not hold up the measurement.
+        script = b"".join(b"look\n" * STALL_LOOKS_PER_MARK + b"say mark %d\n" % k
+                          for k in range(1, STALL_MARKS + 1))
+
+        def ask():
+            try:
+                stalled.s.settimeout(STALL_WATCH_S + 120)
+                stalled.s.sendall(script)
+            except Exception:
+                pass
+
+        asker = threading.Thread(target=ask, daemon=True)
+        asker.start()
+
+        heard = 0          # the highest mark the bystander has heard
+        slowest_gap = 0.0  # between two marks, while they still came
+        worst = 0.0        # the slowest reply
+        asked = 0          # replies since the last mark
+        held = False
+        start = last = time.time()
+        while time.time() - start < STALL_WATCH_S and heard < STALL_MARKS:
+            lat = reply_latency(bystander, 45.0)
+            now = time.time()
+            if lat is None:
+                worst = None
+                break
+            worst = max(worst, lat)
+            if worst >= STALL_LIMIT_S:
+                break
+            m = highest_mark(bystander.buf)
+            if m > heard:
+                slowest_gap = max(slowest_gap, now - last)
+                heard, last, asked = m, now, 0
+            asked += 1
+            if now - last >= max(STALL_HOLD_S, 5 * slowest_gap):
+                held = True
+                break
+            time.sleep(0.2)
+
+        quiet = time.time() - last
+        if worst is None:
+            detail = f"bystander got NOTHING in 45s, after mark {heard} — the loop is stalled"
+        elif worst >= STALL_LIMIT_S:
+            detail = f"a reply took {worst:.1f}s — the loop stalled behind the unread client"
+        elif not held:
+            detail = (f"INCONCLUSIVE — the client that does not read was never held up "
+                      f"({heard} of {STALL_MARKS} marks in {time.time() - start:.0f}s), so a quick "
+                      f"bystander proves nothing; try a longer STALL_WATCH_S")
+        else:
+            detail = (f"slowest reply {worst:.3f}s; {asked} of them in the {quiet:.0f}s after the "
+                      f"other client's output backed up, at mark {heard} of {STALL_MARKS}")
+        ok = held and worst is not None and worst < STALL_LIMIT_S
+        record("BJ bystander unaffected", ok, detail)
+
+        # And the other half: it was held up, not cut off. Once it reads again its
+        # answers carry on from where they stopped, with none missing: before mark N
+        # there are N times a hundred rooms.
+        if ok:
+            t0 = time.time()
+            quiet_since = t0
+            while time.time() - t0 < 60 and time.time() - quiet_since < 5:
+                n = len(stalled.buf)
+                stalled.rd(0.5)
+                if len(stalled.buf) > n:
+                    quiet_since = time.time()
+                if f"mark {STALL_MARKS}" in stalled.buf[-200:]:
+                    break
+            got = stalled.buf[before:]
+            wrong = None
+            top = 0
+            for m in re.finditer(r"mark (\d+)", got):
+                top = int(m.group(1))
+                rooms = got[:m.start()].lower().count("exits:")
+                if rooms != top * STALL_LOOKS_PER_MARK:
+                    wrong = f"{rooms} rooms before mark {top}, not {top * STALL_LOOKS_PER_MARK}"
+                    break
+            record("BJ held, not cut off", wrong is None and top > heard,
+                   wrong or f"{top * STALL_LOOKS_PER_MARK:,} rooms in {len(got):,} characters, none missing, "
+                            f"up to mark {top} of {STALL_MARKS}")
         stalled.close()
         bystander.close()
     except Exception as e:
         record("BJ bystander unaffected", False, f"exception: {e}")
 
+# --- Scenario: replies longer than one segment arrive whole ----------------
+# The other half of BJ. AGNOS keeps one segment in flight per connection, so a
+# server that moves on from a client leaves the rest of a long reply queued. If the
+# client's next command then runs, its answer meets a queue that is not empty and
+# what does not fit is dropped, and a close throws the queue away. Neither may
+# happen to a client that IS reading, however long its round trip. A local link does
+# not show it, so run this one with LINK_DELAY_US=40000 as well: a server that waits
+# 20 ms and moves on passes without the delay, and with it 12 of the 40 rooms arrive
+# and no farewell.
+BURST_LOOKS = 40
+
+
+def read_until(c, done, limit_s):
+    """Read until `done(text so far)` or `limit_s`; returns the text."""
+    n0 = len(c.buf)
+    t0 = time.time()
+    while time.time() - t0 < limit_s and not done(c.buf[n0:]):
+        c.rd(0.2)
+    c.rd(0.5)      # and anything that should not be there
+    return c.buf[n0:]
+
+
+if SCENARIO in ("all", "burst"):
+    try:
+        c = S()
+        c.login("agnosburst")
+        c.rd(1.0)
+        trips = [reply_latency(c, 10.0) for _ in range(5)]
+        if None not in trips:
+            log(f"  a command's round trip: {sorted(trips)[2] * 1000:.0f} ms")
+        c.rd(1.0)
+        c.s.sendall(b"look\n" * BURST_LOOKS)
+        said = read_until(c, lambda t: t.lower().count("exits:") >= BURST_LOOKS, 20)
+        rooms = said.lower().count("exits:")
+        record("burst replies whole", rooms == BURST_LOOKS,
+               f"{rooms} of {BURST_LOOKS} room renders arrived")
+        # A farewell behind more than one segment, with the close right after it.
+        c.s.sendall(b"look\n" * 7 + b"quit\n")
+        said = read_until(c, lambda t: "Farewell." in t, 10)
+        rooms = said.lower().count("exits:")
+        record("farewell before the close", "Farewell." in said and rooms == 7,
+               f"{rooms} of 7 rooms, {len(said)} characters, ending {said[-24:].strip()!r}")
+        c.close()
+    except Exception as e:
+        record("burst replies whole", False, f"exception: {e}")
+
 # --- Scenario: persistence round-trip on a real kernel ---------------------
 # running.md has declared AGNOS persistence unverified end-to-end since 1.7.8.
 if SCENARIO in ("all", "persist") and a is not None:
     try:
+        # Start from a fresh login. `a` has said nothing since the first scenarios,
+        # and on a slow link that can be longer than the server's five idle minutes.
+        try:
+            a.wr("quit", 1.5)
+        except OSError:
+            pass
+        a.close()
+        time.sleep(1.5)
+        a = S()
+        a.login("agnosone")
         a.wr("get notice", 1.5)
+        held = "notice" in a.wr("i", 1.5).lower()
         a.wr("quit", 1.5)
         a.close()
         time.sleep(1.5)
         b = S()
-        greet = b.login("agnosone")
-        inv = b.wr("i", 1.5)
-        kept = "notice" in inv.lower()
-        # On FAIL, look in the guest's /data/players for a stranded <name>.cyml.tmp:
-        # agnos's ext2 rename cannot replace an existing file (roadmap item BV).
-        record("persistence round-trip", kept,
-               "inventory survived logout on a real kernel" if kept
-               else "inventory LOST across logout — the save did not publish (see roadmap BV)")
+        b.login("agnosone")
+        kept = held and "notice" in b.wr("i", 1.5).lower()
+        # On FAIL, look in the guest's /data/players for a stranded <name>.cyml.tmp.
+        # Before AGNOS 1.57.17 the ext2 rename could not replace an existing file,
+        # so every save after a character's first was lost (item BV).
+        if kept:
+            detail = "inventory survived logout on a real kernel"
+        elif held:
+            detail = "inventory LOST across logout — the save did not publish (is the kernel older than 1.57.17?)"
+        else:
+            detail = "nothing to keep: the notice in the start room could not be picked up"
+        record("persistence round-trip", kept, detail)
         b.close()
     except Exception as e:
         record("persistence round-trip", False, f"exception: {e}")
